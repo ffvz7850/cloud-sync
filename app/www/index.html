@@ -397,6 +397,23 @@ table.cmp tr:hover td{background:#f7faff}
 .bf-tgt.queued,.bf-tgt.uploading{background:rgba(21,101,192,.12);color:var(--fn-blue)}
 .bf-tgt.done,.bf-tgt.uploaded{background:rgba(24,160,88,.14);color:var(--fn-green)}
 .bf-tgt.failed{background:rgba(229,69,69,.14);color:var(--fn-red)}
+/* ---- 不一致分组（3.4.0）：折叠头 + 逐条操作行 ---- */
+.bc-mm{border-bottom:1px solid var(--fn-line);background:#fffaf5}
+.bc-mm-head{width:100%;display:flex;align-items:center;gap:8px;padding:8px 16px;border:none;background:none;cursor:pointer;text-align:left;font-size:12.5px;color:var(--fn-text)}
+.bc-mm-head:hover{background:#fff3e6}
+.bc-mm-title{font-weight:600;color:var(--fn-red);white-space:nowrap}
+.bc-mm-title b{font-size:13px}
+.bc-mm-sub{color:var(--fn-sub);font-size:11px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bc-mm-arrow{color:var(--fn-sub);font-size:11px;flex:none}
+.bc-mm-list{border-top:1px solid #fde7d6}
+.mmrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;align-items:center;padding:8px 16px;border-bottom:1px solid #fdf1e6;font-size:12px}
+.mmrow:last-child{border-bottom:none}
+.mmrow:hover{background:#fff6ec}
+.mm-info{min-width:0}
+.mm-info .bf-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.mm-meta{margin-top:3px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--fn-sub);font-size:11px}
+.mm-ops{display:flex;align-items:center;gap:4px;flex:none}
+.mm-ops .linkbtn{min-height:28px;padding:2px 6px}
 
 /* 绑定表单弹层 */
 #bindDlg{background:#fff;border-radius:12px;width:600px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,.2)}
@@ -658,6 +675,13 @@ table.cmp tr:hover td{background:#f7faff}
   .bfrow>:nth-child(2){grid-column:2;grid-row:1;min-width:0}
   .bfrow>:nth-child(3){grid-column:2;grid-row:2;text-align:left;font-size:11px}
   .bfrow>:nth-child(4){grid-column:2;grid-row:3;justify-content:flex-start}
+  /* 不一致分组：手机上说明文字收起，操作按钮换到下一行靠右 */
+  .bc-mm-head{padding:8px 10px}
+  .bc-mm-sub{display:none}
+  .mmrow{grid-template-columns:minmax(0,1fr);gap:4px;padding:8px 10px}
+  .mm-ops{justify-content:flex-end}
+  .mm-ops .linkbtn{min-height:32px}
+  .mm-meta{font-size:11px}
 
   /* ---------- 设置 / 连接 / 表单：label 上、控件下 ---------- */
   .settings-card{margin:8px;padding:16px 14px}
@@ -1022,18 +1046,6 @@ table.cmp tr:hover td{background:#f7faff}
         <label class="switch"><input type="checkbox" id="bdAuto"><span class="sl"></span></label>
         <span class="hint">扫描后自动把缺失文件上传到所有目标</span></div>
       <div class="frow"><label>排除规则</label><input type="text" id="bdExcl" placeholder="逗号分隔，支持 * 通配"></div>
-      <div class="frow"><label>同步模式</label>
-        <select id="bdMode" style="flex:1 1 auto;min-width:0;padding:8px 12px;border:1px solid var(--fn-line);border-radius:8px;background:#fbfdff">
-          <option value="add">只新增（推荐）</option>
-        </select>
-        <span class="hint">只把源目录里云端缺失的文件复制过去，绝不删除云端或本地的任何文件</span></div>
-      <div class="frow"><label>冲突策略</label>
-        <select id="bdConflict" style="flex:1 1 auto;min-width:0;padding:8px 12px;border:1px solid var(--fn-line);border-radius:8px;background:#fbfdff">
-          <option value="skip">跳过已存在</option>
-          <option value="overwrite">覆盖</option>
-          <option value="abort">中止报错</option>
-        </select>
-        <span class="hint">交给 OpenList 服务端执行</span></div>
       <div class="frow"><label>快照模式</label>
         <label class="switch"><input type="checkbox" id="bdSnapshot"><span class="sl"></span></label>
         <span class="hint">记住上次结果：源文件没变且已同步的不再重复核对，扫描更快</span></div>
@@ -2605,8 +2617,14 @@ function dropDiffEntries(entries){
 
 /* ================= 目录绑定 ================= */
 const bindState={bindings:[],expanded:new Set(),selected:{},viewMode:{},treeExpanded:{},
-  // 正在提交上传的绑定 id：按钮禁用与「再点一次」的拦截都看它。
+  mismatchOpen:{},   // bid -> 是否展开「不一致」列表
+  // 正在提交上传的绑定 id（任意提交：本地或后端）。状态条/扫描/整体上传用它。
   submitting:new Set(),
+  // 3.5.0：按文件/文件夹粒度锁 —— serverState[bid]={submitting,paths:Set|null}
+  // （paths=null 表示后端只说了 submitting 没给路径，保守锁全部）；
+  // localJobs[bid]=Map(ckey -> {paths:Set,...}) 是本次点击立刻登记的本地认领。
+  serverState:{},
+  localJobs:{},
   // 提交进度快照（bid -> 后端 submit 视图）。卡片重绘后靠它恢复状态条 ——
   // 后端才是进度的唯一事实来源，前端只负责画。
   subState:{}};
@@ -2627,12 +2645,53 @@ const submitFinalizers={};
 // 单独存是因为 setSubState 会用后端快照覆盖 subState.startedAt（后端旧状态的
 // startedAt=0 会把本地起始时间冲掉，导致刚点下就被误判为「已完成」）。
 const submitStartTimes={};
+const submitPollState={};   // ckey -> {bid, jobId, canFinalize}
+let submitJobSeq=0;
 const BIND_ST_TEXT={missing:"缺失",mismatch:"不一致",uploaded:"已存在",queued:"排队中",uploading:"上传中",failed:"失败",done:"已完成"};
+
+/* ---- 3.5.0：按路径的提交锁 ---- */
+function isBindingSubmitting(bid){
+  const srv=bindState.serverState[bid];
+  const lj=bindState.localJobs[bid];
+  return !!((srv&&srv.submitting)||(lj&&lj.size));
+}
+function submittingPathsFor(bid){
+  const srv=bindState.serverState[bid];
+  // 后端只说 submitting 没给 submittingPaths（旧后端/测试桩）→ 不知道该锁哪个，保守锁全部
+  if(srv&&srv.submitting&&srv.paths===null)return null;
+  const out=new Set();
+  if(srv&&srv.paths)srv.paths.forEach(p=>out.add(p));
+  const lj=bindState.localJobs[bid];
+  if(lj)lj.forEach(j=>{j.paths.forEach(p=>out.add(p));});
+  return out;
+}
+function isScopeSubmitting(bid,paths){
+  const sp=submittingPathsFor(bid);
+  if(sp===null)return true;
+  if(!sp.size)return false;
+  for(const p of (paths||[]))if(sp.has(p))return true;
+  return false;
+}
+function syncDerivedSubmitting(bid){
+  if(isBindingSubmitting(bid))bindState.submitting.add(bid);
+  else bindState.submitting.delete(bid);
+}
+
+/* 有在途/扫描中的卡片时，页面自己低频轮询 —— 后端列表接口现在是「立即返回 +
+后台刷新」，不轮询的话首屏拿到的可能是刷新前的旧状态。 */
+let bindingsPollTimer=null;
+function scheduleBindingsPoll(){
+  const need=(bindState.bindings||[]).some(b=>(b.inFlightCount||0)>0||b.scanStatus==="scanning");
+  if(!need){if(bindingsPollTimer){clearTimeout(bindingsPollTimer);bindingsPollTimer=null;}return;}
+  if(bindingsPollTimer)return;
+  bindingsPollTimer=setTimeout(function(){bindingsPollTimer=null;loadBindings();},3000);
+}
 
 async function loadBindings(){
   try{const d=await api("/api/bindings");bindState.bindings=d.bindings;
     syncSubmitState();
-    renderBindings();}
+    renderBindings();
+    scheduleBindingsPoll();}
   catch(e){$("bindList").innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
 }
 
@@ -2643,18 +2702,25 @@ async function loadBindings(){
  */
 function syncSubmitState(){
   (bindState.bindings||[]).forEach(b=>{
-    if(b.submitting){
-      bindState.submitting.add(b.id);
-      if(!bindState.subState[b.id]){
+    const hasPaths=Array.isArray(b.submittingPaths);
+    bindState.serverState[b.id]={submitting:!!b.submitting,
+      paths:hasPaths?new Set(b.submittingPaths):null};
+    const lj=bindState.localJobs[b.id];
+    const localActive=!!(lj&&lj.size);
+    syncDerivedSubmitting(b.id);
+    const rkey=b.id+"::restore";
+    if(b.submitting&&!localActive){
+      // 刷新页面/别的标签页提交中：靠后端状态恢复禁用态与状态条
+      if(!bindState.subState[b.id]||!bindState.subState[b.id].active){
         bindState.subState[b.id]={active:true,phase:"prepare",done:0,total:0,
           files:0,targets:0,submitted:0,failed:0,percent:0,message:"",
           startedAt:0,finishedAt:0,elapsed:0};
       }
-      if(!submitTimers[b.id])startSubmitPoll(b.id);
-    }else{
-      bindState.submitting.delete(b.id);
+      if(!submitTimers[rkey])startSubmitPoll(rkey,b.id,"",true);
+    }else if(!b.submitting&&!localActive){
+      if(submitTimers[rkey])stopSubmitPoll(rkey);
       const st=bindState.subState[b.id];
-      if(st&&st.active){st.active=false;stopSubmitPoll(b.id);}
+      if(st&&st.active){st.active=false;}
     }
   });
 }
@@ -2756,17 +2822,20 @@ function renderBindingCard(b,oldInfo){
   autoWrap.appendChild(autoLabel);
   ops.appendChild(autoWrap);
 
+  // 只有「提交线程正在跑」才禁用扫描/上传。在途（queued/uploading）不拦：
+  // OpenList 任务确认慢时在途状态可能挂很久，以前一律拦着，用户点扫描/上传
+  // 只会被淡淡地拒掉，看起来就是「点了没反应」。重复提交由后端幂等闸门兜底。
   const busy=bindState.submitting.has(b.id);
-  const uploading=(b.inFlightCount||0)>0;
-  const blocked=busy||uploading;
-  const busyTip=busy?"正在提交上传，请稍候":(uploading?"有 "+(b.inFlightCount||0)+" 个文件正在上传，请等待完成后再扫描":"");
+  const blocked=busy;
+  const busyTip="正在提交上传，请稍候";
   const mkOp=(txt,fn,blockWhileBusy)=>{const btn=document.createElement("button");btn.className="linkbtn";btn.textContent=txt;
-    // 上传/提交进行中禁用「扫描」：扫描会把正在复制的文件判成缺失，
-    // 开了自动上传就会在复制未完成时重复提交同一批文件 —— 典型误操作。
     if(blockWhileBusy&&blocked){btn.disabled=true;btn.title=busyTip;}
     btn.onclick=fn;return btn;};
   ops.appendChild(mkOp(isOpen?"收起":"文件",()=>toggleBinding(b.id)));
-  ops.appendChild(mkOp("扫描",()=>doScan(b.id),true));
+  const scanBtn=mkOp("扫描",()=>doScan(b.id),true);
+  scanBtn._scanBtn=true;
+  if(blocked){scanBtn.dataset.locked="1";scanBtn._baseText="扫描";scanBtn._baseTitle="";}
+  ops.appendChild(scanBtn);
   ops.appendChild(mkOp("编辑",()=>openBindForm(b)));
   const delBtn=mkOp("删除",async()=>{
     const ok=await askConfirm("删除同步","确定删除同步「"+b.name+"」？已上传的文件不受影响。","删除");
@@ -2816,6 +2885,14 @@ const BIND_PAGE_SIZE=200;
 
 const PENDING_SET=new Set(["missing","mismatch","failed"]);
 const isPendingFile=f=>Object.values(f.targets||{}).some(s=>PENDING_SET.has(s.status));
+const hasMismatchTarget=f=>Object.values(f.targets||{}).some(s=>s&&s.status==="mismatch");
+const hasUploadableTarget=f=>Object.values(f.targets||{}).some(s=>s&&(s.status==="missing"||s.status==="failed"));
+/* 只有「不一致」没有别的待办（缺失/失败/在途）的文件：从主列表移出，只在「不一致」分组里出现 */
+function isMismatchOnly(f){
+  const vals=Object.values(f.targets||{});
+  return vals.some(s=>s&&s.status==="mismatch") &&
+    !vals.some(s=>s&&(s.status==="missing"||s.status==="failed"||s.status==="queued"||s.status==="uploading"));
+}
 
 function renderBindingDetail(bid,b,bodyEl){
   bodyEl.innerHTML="";  // 关键：先清空，否则轮询刷新会在旧列表后再追加一组
@@ -2829,6 +2906,9 @@ function renderBindingDetail(bid,b,bodyEl){
   const files=b.files||[];
   const sel=bindState.selected[bid]||(bindState.selected[bid]=new Set());
   const mode=bindState.viewMode[bid]||"tree";
+  const mismatchFiles=files.filter(hasMismatchTarget);     // 「不一致」分组（逐条处理）
+  const uploadableFiles=files.filter(hasUploadableTarget); // 缺失/失败：可批量上传
+  const listFiles=files.filter(f=>!isMismatchOnly(f));      // 主列表（不一致-only 的行移到分组里）
 
   // 操作栏
   const bar=document.createElement("div");bar.className="bc-files-bar";
@@ -2850,31 +2930,46 @@ function renderBindingDetail(bid,b,bodyEl){
     };
   });
   bar.appendChild(seg);
-  const busy=bindState.submitting.has(bid);
+  const busy=isBindingSubmitting(bid);
   const mkBarBtn=(txt,fn,primary)=>{const btn=document.createElement("button");
     btn.className=primary?"btn small":"linkbtn";btn.textContent=txt;
-    // 提交进行中一律禁用：再点一次没有意义（后端也会拒），
-    // 至少别让按钮看起来还能点。
-    if(busy){btn.disabled=true;btn.title="正在提交上传，请稍候";}
+    // 整体按钮（上传选中/全部上传）覆盖任意文件：有提交进行中就禁用；
+    // 文件夹/单文件按钮由各自的范围判断（互不影响）。
+    btn._bulkUpload=true;btn._baseText=txt;btn._baseTitle="";
+    if(busy){btn.disabled=true;btn.title="正在提交上传，请稍候";btn.dataset.locked="1";}
     btn.onclick=fn;return btn;};
   bar.appendChild(mkBarBtn("上传选中",async()=>{
     if(!sel.size){toast("请先勾选文件");return;}
-    await doUpload(bid,[...sel],null);
+    await doUpload(bid,[...sel],null,false,"",[...sel]);
   }));
-  bar.appendChild(mkBarBtn("全部上传",async()=>{
-    if(!pendingFiles.length){toast("没有待处理文件");return;}
-    await doUpload(bid,null,null,true);
-  },true));
+  const allBtn=mkBarBtn("全部上传",async()=>{
+    if(!uploadableFiles.length){toast("没有缺失文件需要上传；不一致文件请在上方逐个处理");return;}
+    await doUpload(bid,null,null,true,"",uploadableFiles.map(f=>f.relPath));
+  },true);
+  if(!uploadableFiles.length&&!busy){
+    allBtn.disabled=true;
+    allBtn._noFilesDisabled=true;
+    allBtn._noFilesTitle="没有缺失文件需要上传（不一致文件请在「不一致」里逐个处理：覆盖上传或加命名号）";
+    allBtn.title=allBtn._noFilesTitle;
+  }
+  bar.appendChild(allBtn);
   bodyEl.appendChild(bar);
 
-  // 列表
+  // 不一致分组：批量/普通上传固定跳过它们；点标题展开，逐条选覆盖上传/加命名号
+  if(mismatchFiles.length){
+    bodyEl.appendChild(buildMismatchSection(bid,b,mismatchFiles,bodyEl));
+  }
+
+  // 列表（缺失/失败/在途；纯不一致的行只在上面的分组里）
   const fl=document.createElement("div");fl.className="bc-files";
-  if(!files.length){
-    fl.innerHTML='<div class="empty">'+(b.scanStatus==="done"?"本地与云端已完全同步，没有待处理文件":"尚未扫描，点「扫描」检测缺失文件")+'</div>';
+  if(!listFiles.length){
+    fl.innerHTML='<div class="empty">'+(mismatchFiles.length
+      ?"没有缺失文件需要上传；不一致项已在上方列出"
+      :(b.scanStatus==="done"?"本地与云端已完全同步，没有待处理文件":"尚未扫描，点「扫描」检测缺失文件"))+'</div>';
   }else if(mode==="tree"){
-    renderTreeView(fl,files,b.cloudTargets,bid,sel);
+    renderTreeView(fl,listFiles,b.cloudTargets,bid,sel);
   }else{
-    const pg={files:files,targets:b.cloudTargets,rendered:0};
+    const pg={files:listFiles,targets:b.cloudTargets,rendered:0};
     fl._pg=pg;
     fl.onscroll=()=>{
       if(fl.scrollHeight-fl.scrollTop-fl.clientHeight<120&&pg.rendered<pg.files.length){
@@ -2884,6 +2979,79 @@ function renderBindingDetail(bid,b,bodyEl){
     appendBindingRows(fl,pg,sel,bid);
   }
   bodyEl.appendChild(fl);
+}
+
+/* ---- 不一致分组（3.4.0）：批量上传跳过，逐条选择覆盖上传 / 加命名号 ---- */
+function buildMismatchSection(bid,b,mismatchFiles,bodyEl){
+  const open=!!bindState.mismatchOpen[bid];
+  const box=document.createElement("div");box.className="bc-mm";
+  const head=document.createElement("button");head.type="button";head.className="bc-mm-head";
+  head.innerHTML='<span class="bc-mm-title">⚠ 不一致 <b>'+mismatchFiles.length+'</b> 项</span>'+
+    '<span class="bc-mm-sub">批量上传时已跳过 · 点击'+(open?"收起":"展开")+'，逐条选择「覆盖上传」或「加命名号」</span>'+
+    '<span class="bc-mm-arrow">'+(open?"▾":"▸")+'</span>';
+  head.onclick=()=>{
+    bindState.mismatchOpen[bid]=!bindState.mismatchOpen[bid];
+    const oldFl=bodyEl.querySelector(".bc-files");
+    const top=oldFl?oldFl.scrollTop:0;
+    renderBindingDetail(bid,b,bodyEl);
+    const newFl=bodyEl.querySelector(".bc-files");
+    if(newFl)newFl.scrollTop=top;
+  };
+  box.appendChild(head);
+  if(open){
+    const list=document.createElement("div");list.className="bc-mm-list";
+    mismatchFiles.forEach(f=>list.appendChild(buildMismatchRow(bid,f,b.cloudTargets)));
+    box.appendChild(list);
+  }
+  return box;
+}
+
+function buildMismatchRow(bid,f,targets){
+  const row=document.createElement("div");row.className="mmrow";
+  const info=document.createElement("div");info.className="mm-info";
+  const p=document.createElement("div");p.className="bf-path";p.textContent=f.relPath;p.title=f.relPath;
+  const meta=document.createElement("div");meta.className="mm-meta";
+  meta.appendChild(document.createTextNode("本地 "+fmtSize(f.size)));
+  Object.entries(f.targets||{}).forEach(([tid,s])=>{
+    if(!s||s.status!=="mismatch")return;
+    const target=targets.find(t=>t.id===tid);
+    const shortPath=target?(target.path.split("/").pop()||target.path):tid;
+    const tag=document.createElement("span");tag.className="bf-tgt mismatch";
+    tag.textContent=shortPath+"·云端 "+(s.cloudSize?fmtSize(s.cloudSize):"大小不同");
+    tag.title=(target?target.path+" · ":"")+
+      (s.error||("本地 "+fmtSize(f.size)+" / 云端 "+fmtSize(s.cloudSize||0)));
+    meta.appendChild(tag);
+  });
+  info.append(p,meta);
+  const ops=document.createElement("div");ops.className="mm-ops";
+  const scope=[f.relPath];
+  const locked=isScopeSubmitting(bid,scope);
+  const mk=(txt,action,title)=>{
+    const btn=document.createElement("button");btn.className="linkbtn";
+    btn._uploadPaths=scope;btn._uploadKind="conflict";btn._baseTitle=title;
+    if(locked){
+      btn.textContent="提交中";btn.disabled=true;btn.title="正在提交上传，请稍候";
+      btn.dataset.locked="1";btn._baseText=txt;
+    }else{
+      btn.textContent=txt;btn.title=title;
+    }
+    btn.onclick=()=>doConflictUpload(bid,f.relPath,action);
+    return btn;
+  };
+  ops.appendChild(mk("覆盖上传","overwrite","用本地文件覆盖云端同名文件"));
+  ops.appendChild(mk("加命名号","rename","保留云端旧文件：把它改名为「名称 (1).扩展名」，再把本地文件按原名上传"));
+  row.append(info,ops);
+  return row;
+}
+
+async function doConflictUpload(bid,relPath,action){
+  if(isScopeSubmitting(bid,[relPath])){toast("正在提交上传，请稍候…");return;}
+  if(action==="rename"){
+    const ok=await askConfirm("加命名号",
+      "将把云端已有的同名旧文件改名为「文件名 (1).扩展名」保留，再把本地文件按原名上传。","确定");
+    if(!ok)return;
+  }
+  await doUpload(bid,[relPath],null,false,action);
 }
 
 function buildFileRow(f,targets,sel,bid){
@@ -2905,10 +3073,13 @@ function buildFileRow(f,targets,sel,bid){
     tgts.appendChild(tag);
   });
   if(isPendingFile(f)){
+    const scope=[f.relPath];
     const upBtn=document.createElement("button");upBtn.className="linkbtn";
     upBtn.style.fontSize="11px";
-    if(bindState.submitting.has(bid)){
+    upBtn._uploadPaths=scope;upBtn._uploadKind="file";
+    if(isScopeSubmitting(bid,scope)){
       upBtn.disabled=true;upBtn.textContent="提交中";upBtn.title="正在提交上传，请稍候";
+      upBtn.dataset.locked="1";upBtn._baseText="上传";upBtn._baseTitle="";
     }else{
       upBtn.textContent="上传";
     }
@@ -2985,14 +3156,17 @@ function buildFolderNode(node,depth,targets,bid,sel,expanded,allFiles,allTargets
     const done=document.createElement("span");done.className="bf-badge done";done.textContent="✓";
     row.appendChild(done);
   }
-  // 一键上传（有待处理文件时才出现）
+  // 一键上传（有待处理文件时才出现）：只锁正在提交的文件夹（及其父/子路径重叠项）
   if(node.pendingCount>0){
+    const scope=[];collectPendingPaths(node,scope);
     const upBtn=document.createElement("button");upBtn.className="linkbtn";
     upBtn.style.fontSize="11px";
-    if(bindState.submitting.has(bid)){
+    upBtn._uploadPaths=scope;upBtn._uploadKind="folder";
+    if(isScopeSubmitting(bid,scope)){
       upBtn.disabled=true;
       upBtn.innerHTML='<span class="spin" style="width:10px;height:10px;border-width:1.5px"></span> 提交中';
       upBtn.title="正在提交上传，请稍候";
+      upBtn.dataset.locked="1";upBtn._baseText="一键上传";upBtn._baseTitle="";
     }else{
       upBtn.textContent="一键上传";
     }
@@ -3046,27 +3220,30 @@ function collectPendingPaths(node,out){
 async function uploadFolder(bid,node){
   const paths=[];collectPendingPaths(node,paths);
   if(!paths.length){toast("该文件夹没有待上传文件");return;}
-  await doUpload(bid,paths,null);
+  await doUpload(bid,paths,null,false,"",paths);
 }
 
 async function doScan(bid){
-  // 前端第一道拦截：上传/提交进行中禁止扫描，避免重复上传。
-  // （后端的 can_scan 闸门是最终裁决，这里只是少发一次无用请求。）
+  // 只在「提交线程正在跑」时拦截（此时文件状态还没落定）；
+  // 在途（排队/上传中）不再拦 —— 后端 _do_scan 会按任务/云端继续核对在途项，
+  // 不会重复提交。以前在途也拦，OpenList 任务确认慢时按钮像坏了一样。
   const b=bindState.bindings.find(x=>x.id===bid);
-  if(b){
-    if(bindState.submitting.has(bid)){toast("正在提交上传，请稍候再扫描");return;}
-    if((b.inFlightCount||0)>0){toast("有 "+(b.inFlightCount||0)+" 个文件正在上传，请等待完成后再扫描");return;}
-  }
+  if(b&&bindState.submitting.has(bid)){toast("正在提交上传，请稍候再扫描");return;}
   try{await api("/api/bindings/scan",{body:{id:bid}});toast("已开始扫描");
-    // 轮询扫描状态
+    // 轮询扫描状态（大目录 + 慢云盘扫描可能超过 3 分钟，给到 10 分钟）
     let tries=0;
     const iv=setInterval(async()=>{
       tries++;
       await loadBindings();
-      const b=bindState.bindings.find(x=>x.id===bid);
-      if(!b||b.scanStatus!=="scanning"||tries>120){clearInterval(iv);
-        if(b&&b.autoUpload&&b.scanStatus==="done")toast("扫描完成，已自动上传");
-        else if(b)toast("扫描完成");
+      const cur=bindState.bindings.find(x=>x.id===bid);
+      if(!cur||cur.scanStatus!=="scanning"||tries>400){clearInterval(iv);
+        if(!cur)return;
+        if(cur.scanStatus==="error")toast("扫描失败："+(cur.scanError||"请查看运行日志"));
+        else if(cur.scanStatus==="done"){
+          if(cur.autoUpload)toast("扫描完成，已自动上传");
+          else if(cur.scanWarning)toast("扫描完成（部分目录读取失败，详情见卡片提示）");
+          else toast("扫描完成");
+        }else toast("扫描仍在后台进行，请稍后刷新查看");
       }
     },1500);
   }catch(e){toast(e.message);}
@@ -3084,75 +3261,95 @@ const SUBMIT_PHASE_TEXT={
   error:"提交失败"
 };
 
-async function doUpload(bid,relPaths,targetIds,all){
-  // 防重复点击的第二道闸门（第一道是按钮禁用）：键盘回车、连点、脚本触发
-  // 都可能绕过 UI。真正说了算的是后端的幂等闸门，这里只是少发一次无用请求。
-  if(bindState.submitting.has(bid)){toast("正在提交上传，请稍候…");return;}
-  bindState.submitting.add(bid);
-  submitFinalized.delete(bid);
-  submitStartTimes[bid]=Math.floor(Date.now()/1000);
-  // 立刻给出反馈：状态条先出现、按钮先转圈 —— 此刻请求还没发出去。
-  // 用户看到"有反应"才会停止重复点击，这是本次改动的核心。
+async function doUpload(bid,relPaths,targetIds,all,conflictAction,scopePaths){
+  // 本地认领（只锁重叠的文件夹/文件；不同文件夹互不影响）
+  let claimPaths=[];
+  if(Array.isArray(scopePaths))claimPaths=scopePaths.slice();
+  else if(Array.isArray(relPaths))claimPaths=relPaths.slice();
+  const curPaths=submittingPathsFor(bid);
+  if(curPaths===null||(claimPaths.length&&curPaths&&claimPaths.some(p=>curPaths.has(p)))){
+    toast("该文件正在提交上传，请稍候…");return;
+  }
+  if(all&&isBindingSubmitting(bid)){toast("正在提交上传，请稍候…");return;}
+  const ckey="sj"+(++submitJobSeq);
+  const nowSec=Math.floor(Date.now()/1000);
+  const job={ckey,bid,paths:new Set(claimPaths),jobId:"",startedAt:nowSec};
+  if(!bindState.localJobs[bid])bindState.localJobs[bid]=new Map();
+  bindState.localJobs[bid].set(ckey,job);
+  syncDerivedSubmitting(bid);
+  submitFinalized.delete(ckey);
+  submitStartTimes[ckey]=nowSec;
+  submitPollState[ckey]={bid,jobId:"",canFinalize:false};
+
+  // 立刻给出反馈：状态条先出现、对应按钮先转圈 —— 此刻请求还没发出去。
   setSubState(bid,{active:true,phase:"prepare",done:0,total:0,files:0,targets:0,
     submitted:0,failed:0,percent:0,message:"",cloudName:"",
-    startedAt:Math.floor(Date.now()/1000),finishedAt:0,elapsed:0});
+    startedAt:nowSec,finishedAt:0,elapsed:0});
   addSubBarToCard(bid);
   refreshBindingActions(bid);
-  startSubmitPoll(bid);
+  startSubmitPoll(ckey,bid,"",false);
 
   let toastShown=false;
-  // 收尾：后端 submit 进入终态（或请求本身失败）时执行，只跑一次。
-  // 提交请求调的是异步端点、毫秒级返回，界面不再等那十几秒的网络往返，
-  // 真正的完成/失败由进度轮询（纯内存、每 500ms） drive 到这里。
   const finalize=async(finalState)=>{
-    if(submitFinalized.has(bid))return;
-    submitFinalized.add(bid);
-    if(finalState)setSubState(bid,finalState);
-    bindState.submitting.delete(bid);
-    stopSubmitPoll(bid);
-    delete submitFinalizers[bid];
-    delete submitStartTimes[bid];
-    const st=bindState.subState[bid]||{};
+    if(submitFinalized.has(ckey))return;
+    submitFinalized.add(ckey);
+    stopSubmitPoll(ckey);
+    delete submitFinalizers[ckey];
+    delete submitStartTimes[ckey];
+    delete submitPollState[ckey];
+    const jobs=bindState.localJobs[bid];
+    if(jobs)jobs.delete(ckey);
+    const hadJob=!!(jobs&&jobs.size);
+    if(!hadJob)delete bindState.localJobs[bid];
+    syncDerivedSubmitting(bid);
+    if(finalState&&!hadJob)setSubState(bid,finalState);
+    const st=finalState||bindState.subState[bid]||{};
     const submitted=Number(st.submitted)||0;
     const failed=st.phase==="error";
     refreshBindingActions(bid);
     if(!toastShown){
       toastShown=true;
       if(failed)toast("提交失败："+(st.message||"请查看日志"));
-      else if(submitted>0)toast("已提交 "+submitted+" 个文件，云端复制中");
+      else if(submitted>0){
+        if(conflictAction==="rename")toast("已提交：旧文件将改名保留，正在上传本地版本");
+        else if(conflictAction==="overwrite")toast("已提交覆盖上传，云端复制中");
+        else toast("已提交 "+submitted+" 个文件，云端复制中");
+      }
       else toast("没有需要上传的文件");
     }
     if(relPaths)relPaths.forEach(p=>bindState.selected[bid]&&bindState.selected[bid].delete(p));
-    // 重新渲染列表；展开的卡片会自动重新拉取详情
+    // 重新渲染列表；展开的卡片会自动重新拉取详情（也会同步 serverState）
     await loadBindings();
-    // 立刻刷一次传输列表：绑定任务是 OpenList 服务端复制，进度只能在传输列表看，
-    // 不刷的话用户切过去看到的还是上一轮的旧列表，像"点了什么都没发生"。
+    refreshBindingActions(bid);
+    // 立刻刷一次传输列表
     loadTasks();
     if(!failed&&submitted>0){
-      // copy 是异步的，15 秒后自动扫描一次刷新状态；同时盯着云端复制进度。
-      setTimeout(async()=>{
-        try{await api("/api/bindings/scan",{body:{id:bid}});}catch(e){}
-      },15000);
+      // 盯着云端复制进度；复制任务全部结束后自动扫描确认
       startProgressPoll(bid);
     }
   };
-  submitFinalizers[bid]=finalize;
+  submitFinalizers[ckey]=finalize;
 
-  // 提交请求本身：异步端点校验通过后立刻返回，后台线程慢慢跑。
-  // 这里 await 的只是「受理成功」这一下（毫秒级），不再是整个提交过程。
   try{
     const body={id:bid,asyncMode:true};
     if(all)body.all=true;
     else body.relPaths=relPaths;
     if(targetIds)body.targetIds=targetIds;
-    await api("/api/bindings/upload",{body});
-    // 受理请求返回后立刻查一次状态：不再干等下一次 500ms 轮询。
-    // 若后端线程还没登记（真实异步提交常见），tick 读到旧状态不会收尾，
-    // 后续轮询会在提交真正完成后收尾 —— 两条路径都正确。
-    const tick=submitTicks[bid];
-    if(tick)tick();
+    if(conflictAction)body.conflictAction=conflictAction;
+    const res=await api("/api/bindings/upload",{body});
+    const jobId=(res&&res.jobId)||"";
+    if(jobId){
+      job.jobId=jobId;
+      startSubmitPoll(ckey,bid,jobId,true);
+    }else{
+      const ps=submitPollState[ckey];
+      if(ps)ps.canFinalize=true;
+      const tick=submitTicks[ckey];
+      if(tick)tick();
+      else startSubmitPoll(ckey,bid,"",true);
+    }
   }catch(e){
-    // 受理失败（校验错误/网络错误）：后端根本没开始提交，直接报错收尾。
+    // 受理失败（校验错误/重叠被拒/网络错误）：直接报错收尾
     toast(e.message);
     await finalize({active:false,phase:"error",percent:0,message:e.message});
   }
@@ -3241,77 +3438,84 @@ function paintSubBar(wrap,st){
  * 就地改 DOM 而**不**重绘整卡：重绘会把用户展开的目录树收起、滚动位置
  * 打回顶部 —— 那正是「点一下界面乱跳」的来源。
  */
-function refreshBindingActions(bid){
+function setBtnLocked(btn,locked,kind){
+  if(locked){
+    if(!btn.dataset.locked){
+      btn.dataset.locked="1";
+      btn._baseText=btn.textContent;
+      if(btn._baseTitle===undefined)btn._baseTitle=btn.title||"";
+    }
+    btn.disabled=true;
+    btn.title="正在提交上传，请稍候";
+    if(kind==="folder"){
+      btn.innerHTML='<span class="spin" style="width:10px;height:10px;border-width:1.5px"></span> 提交中';
+    }else{
+      btn.textContent="提交中";
+    }
+  }else if(btn.dataset.locked){
+    delete btn.dataset.locked;
+    btn.textContent=btn._baseText||"";
+    if(btn._baseTitle)btn.title=btn._baseTitle;else btn.removeAttribute("title");
+    btn.disabled=!!btn._noFilesDisabled;
+    if(btn._noFilesDisabled&&btn._noFilesTitle)btn.title=btn._noFilesTitle;
+  }
+}
+
+/** 只更新有标记的按钮：文件夹/单文件按路径范围、扫描与整体按钮按绑定是否忙。 */
+function applyUploadLocks(bid){
   const card=document.querySelector('.bcard[data-bid="'+bid+'"]');
   if(!card)return;
-  const b=bindState.bindings.find(x=>x.id===bid);
-  const submitting=bindState.submitting.has(bid);
-  const uploading=!!(b&&(b.inFlightCount||0)>0);
-  const busy=submitting||uploading;
-  const busyTip=submitting?"正在提交上传，请稍候":
-    (uploading?"正在上传 "+(b.inFlightCount||0)+" 个文件，请等待完成后再扫描":"");
-  const BLOCKED=["一键上传","上传","上传选中","全部上传","扫描"];
+  const anyBusy=isBindingSubmitting(bid);
   card.querySelectorAll("button").forEach(btn=>{
-    const label=(btn.dataset.subLabel||btn.textContent||"").trim();
-    if(busy&&BLOCKED.indexOf(label)>=0){
-      btn.dataset.subLabel=label;     // 记下原文案，结束后还原
-      btn.disabled=true;
-      btn.title=busyTip;
-      if(label==="一键上传"){
-        btn.innerHTML='<span class="spin" style="width:10px;height:10px;border-width:1.5px"></span> 提交中';
-      }else{
-        btn.textContent=(label==="扫描")?(submitting?"提交中…":"上传中…"):"提交中";
-      }
-    }else if(!busy&&btn.dataset.subLabel){
-      btn.disabled=false;
-      btn.textContent=btn.dataset.subLabel;
-      btn.removeAttribute("title");
-      delete btn.dataset.subLabel;
+    if(btn._scanBtn){setBtnLocked(btn,anyBusy,"scan");return;}
+    if(btn._bulkUpload){setBtnLocked(btn,anyBusy,"bulk");return;}
+    if(btn._uploadPaths){
+      setBtnLocked(btn,isScopeSubmitting(bid,btn._uploadPaths),btn._uploadKind||"file");
     }
   });
 }
+function refreshBindingActions(bid){applyUploadLocks(bid);}
 
 /* ---- 提交进度轮询（轻量：只读后端内存，不打云端） ---- */
 
-function startSubmitPoll(bid){
-  stopSubmitPoll(bid);
+function startSubmitPoll(ckey,bid,jobId,canFinalize){
+  stopSubmitPoll(ckey);
   let idle=0;
+  const state=submitPollState[ckey]||(submitPollState[ckey]={});
+  state.bid=bid;state.jobId=jobId||"";
+  if(canFinalize!==undefined)state.canFinalize=!!canFinalize;
   const tick=async()=>{
     try{
-      const d=await api("/api/bindings/progress?id="+encodeURIComponent(bid)+"&submit=1");
+      const url="/api/bindings/progress?id="+encodeURIComponent(bid)+"&submit=1"+
+        (state.jobId?"&job="+encodeURIComponent(state.jobId):"");
+      const d=await api(url);
       const st=d.progress&&d.progress.submit;
       if(!st){idle++;return;}
-      setSubState(bid,st);
-      if(st.active){idle=0;}
-      else{
-        // 关键：异步提交下，后端线程可能还没来得及 _submit_try_begin，
-        // 此时轮询读到的是「上一次」的旧终态（finishedAt 早于本次开始）。
-        // 必须等本次提交真正写出 finishedAt（>= 本次 startedAt-1）才认完成，
-        // 否则按钮会在刚点下的一瞬间被错误恢复、用户以为没点上。
-        const started=Number(submitStartTimes[bid])||0;
-        const finished=Number(st.finishedAt)||0;
-        const isThisRun=started===0||finished>=started-1;
-        if(isThisRun){
-          const fin=submitFinalizers[bid];
-          if(fin)fin(st);
-          if(++idle>=2)stopSubmitPoll(bid);   // 连续两次已收尾 → 停
-        }else{
-          idle=0;   // 还是上一次的旧状态，继续等本次登记
-        }
+      const started=Number(submitStartTimes[ckey])||0;
+      const finished=Number(st.finishedAt)||0;
+      const isThisRun=started===0||finished>=started-1;
+      if(st.active||isThisRun)setSubState(bid,st);
+      if(st.active){idle=0;return;}
+      if(state.canFinalize&&isThisRun){
+        const fin=submitFinalizers[ckey];
+        if(fin)fin(st);
+        if(++idle>=2)stopSubmitPoll(ckey);
+      }else{
+        idle++;
+        if(!state.canFinalize&&idle>=4)stopSubmitPoll(ckey);
       }
     }catch(e){
-      // 进度查不到不该打扰用户：提交本身还在跑，主请求返回时会给出结论。
-      if(++idle>=4)stopSubmitPoll(bid);
+      if(++idle>=4)stopSubmitPoll(ckey);
     }
   };
-  submitTimers[bid]=setInterval(tick,500);
-  submitTicks[bid]=tick;
+  submitTimers[ckey]=setInterval(tick,500);
+  submitTicks[ckey]=tick;
   tick();
 }
-
-function stopSubmitPoll(bid){
-  if(submitTimers[bid]){clearInterval(submitTimers[bid]);delete submitTimers[bid];}
-  delete submitTicks[bid];
+function stopSubmitPoll(ckey){
+  if(submitTimers[ckey]){clearInterval(submitTimers[ckey]);delete submitTimers[ckey];}
+  delete submitTicks[ckey];
+  delete submitPollState[ckey];
 }
 
 /* ---- 云端复制进度轮询（提交完成之后） ---- */
@@ -3319,13 +3523,22 @@ function stopSubmitPoll(bid){
 const progressTimers={};
 function startProgressPoll(bid){
   stopProgressPoll(bid);
-  let ticks=0;
+  let ticks=0,sawActive=false,idleTicks=0,errTicks=0;
   progressTimers[bid]=setInterval(async()=>{
     ticks++;
     try{
       const d=await api("/api/bindings/progress?id="+encodeURIComponent(bid));
       const p=d.progress;
-      if(p&&p.hasActive){
+      if(p&&p.error){
+        errTicks++;
+        // 任务列表查询失败：连续几次都拿不到就退化为直接扫描确认
+        if(errTicks>=4){
+          stopProgressPoll(bid);
+          await loadBindings();
+          scheduleConfirmScan(bid,1200);
+        }
+      }else if(p&&p.hasActive){
+        sawActive=true;idleTicks=0;errTicks=0;
         const running=p.running[0];
         if(running){
           // 原来是每 2 秒弹一次 toast（"复制中：xxx 45%"）—— 连续几十条提示
@@ -3334,10 +3547,15 @@ function startProgressPoll(bid){
             percent:Number(running.progress)||0,
             cloudName:running.name||""});
         }
-      }else if(ticks>3){
-        // 连续几次无任务，停止轮询
-        stopProgressPoll(bid);
-        await loadBindings();
+      }else{
+        errTicks=0;idleTicks++;
+        // 见过运行中的任务 → 连续 2 轮（4 秒）无任务即判定复制结束；
+        // 一开始就没见过（小文件复制太快，任务早已完成）→ 等 3 轮再确认。
+        if((sawActive&&idleTicks>=2)||(!sawActive&&ticks>=3)){
+          stopProgressPoll(bid);
+          await loadBindings();
+          scheduleConfirmScan(bid,1200);
+        }
       }
     }catch(e){}
     // 大文件夹的复制可能跑很久；原来 60 秒就放弃，用户后半程再也看不到进度。
@@ -3346,6 +3564,57 @@ function startProgressPoll(bid){
 }
 function stopProgressPoll(bid){
   if(progressTimers[bid]){clearInterval(progressTimers[bid]);delete progressTimers[bid];}
+}
+
+/* ---- 上传完成后的自动确认扫描 ----
+   云端复制任务结束后，绑定里的在途项会被逐个推进为 uploaded，但 files 列表与
+   scanStats 仍留着上传前的旧结论（卡片上还写着缺失/待处理 N 个），必须重扫一次
+   才会清掉。这里在复制任务全部结束后自动触发一次扫描并等它结束，用户不用再手点。 */
+const confirmScanState={};
+function waitMs(ms){return new Promise(r=>setTimeout(r,ms));}
+function scheduleConfirmScan(bid,delay){
+  const st=confirmScanState[bid]||(confirmScanState[bid]={running:false,pending:false,timer:null});
+  if(st.running){st.pending=true;return;}
+  if(st.timer)return;
+  st.timer=setTimeout(()=>{st.timer=null;confirmScanAfterUpload(bid);},delay||1200);
+}
+async function confirmScanAfterUpload(bid){
+  const st=confirmScanState[bid]||(confirmScanState[bid]={running:false,pending:false,timer:null});
+  if(st.running){st.pending=true;return;}
+  if(bindState.submitting.has(bid)){scheduleConfirmScan(bid,3000);return;}
+  st.running=true;
+  try{
+    const cur=bindState.bindings.find(x=>x.id===bid);
+    if(!cur)return;
+    if(cur.scanStatus!=="scanning"){
+      try{await api("/api/bindings/scan",{body:{id:bid}});}
+      catch(e){
+        // 可能刚好提交还没完全收尾 / 别的扫描在跑：过几秒再试一次
+        st.running=false;
+        scheduleConfirmScan(bid,5000);
+        return;
+      }
+    }
+    for(let i=0;i<240;i++){
+      await waitMs(1500);
+      await loadBindings();
+      const c=bindState.bindings.find(x=>x.id===bid);
+      if(!c)break;
+      if(c.scanStatus==="scanning")continue;
+      if(c.scanStatus==="done"){
+        const left=Number(c.missingCount)||0;
+        if(left>0)toast("上传完成，校验后仍有 "+left+" 个待处理（见卡片）");
+        else toast("上传完成，已自动扫描确认");
+      }else if(c.scanStatus==="error"){
+        toast("上传完成，但自动扫描失败："+(c.scanError||"请查看运行日志"));
+      }
+      loadTasks();
+      break;
+    }
+  }finally{
+    st.running=false;
+    if(st.pending){st.pending=false;scheduleConfirmScan(bid,300);}
+  }
 }
 
 $("btnNewBinding").onclick=()=>openBindForm(null);
@@ -3367,8 +3636,6 @@ function openBindForm(b){
     $("bdLocal").value=b.localPath;
     $("bdAuto").checked=b.autoUpload;
     $("bdExcl").value=(b.excludeNames||[]).join(", ");
-    $("bdMode").value=b.syncMode||"add";
-    $("bdConflict").value=b.conflictPolicy||"skip";
     $("bdSnapshot").checked=!!b.sourceSnapshot;
     renderTargetEditors(b.cloudTargets.map(t=>({path:t.path,enabled:t.enabled,id:t.id})));
   }else{
@@ -3376,8 +3643,6 @@ function openBindForm(b){
     $("bdLocal").value=state.config.localSourceRoot||"";
     $("bdAuto").checked=false;
     $("bdExcl").value=(state.config.excludeNames||[]).join(", ");
-    $("bdMode").value="add";
-    $("bdConflict").value="overwrite";
     $("bdSnapshot").checked=false;
     renderTargetEditors([{path:state.config.cloudRoot||"/",enabled:true}]);
   }
@@ -3435,8 +3700,6 @@ $("bdSaveBtn").onclick=async()=>{
     // 干脆不传：新建走默认，编辑时保持原值。
     autoUpload:$("bdAuto").checked,
     excludeNames:$("bdExcl").value,
-    syncMode:$("bdMode").value,
-    conflictPolicy:$("bdConflict").value,
     sourceSnapshot:$("bdSnapshot").checked,
   };
   if(!body.localPath){$("bdError").textContent="请填写 OpenList 源目录";return;}

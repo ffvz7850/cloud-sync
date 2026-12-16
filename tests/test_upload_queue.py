@@ -795,5 +795,21 @@ class SaveIsolationTest(unittest.TestCase):
         os.unlink(local)
 
 
+class MissingStoreFileTest(unittest.TestCase):
+    """首次运行还没有队列文件不是「解析失败」（原实现 FileNotFoundError 会被
+    当成损坏日志刷 ERROR 并置 _load_failed，连 save 都被拦住）。"""
+
+    def test_missing_file_not_parse_error(self):
+        support.temp_data_dir()
+        path = os.path.join(os.environ["TRIM_PKGVAR"], "not_created_yet.json")
+        logs = []
+        q = upload_queue.UploadQueue(FakeClient(), path=path, log=logs.append)
+        self.assertEqual(q._tasks, [])
+        self.assertFalse(q._load_failed)
+        self.assertEqual([x for x in logs if "解析失败" in x], [])
+        q.save(force=True)
+        self.assertTrue(os.path.exists(path), "缺文件不应拦住首次保存")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

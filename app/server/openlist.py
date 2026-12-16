@@ -128,6 +128,31 @@ class NetworkError(OpenlistError):
         OpenlistError.__init__(self, message, code=None, status=status, kind="network")
 
 
+def is_ratelimit_error(exc):
+    """这条错误是不是「被上游限流了（429 / Too Many Requests）」。
+
+    对 OpenList 来说这不是一个专门的错误类型：豆包/Chunk 驱动把上游的 429
+    包成普通错误消息（`status: 429 Too Many Requests`），原样透传给本应用。
+    所以只能看消息文本 + code/status。只认明确的限流信号，避免把路径里带
+    "429" 的普通业务错误误判成可重试。
+    """
+    if isinstance(exc, AuthError):
+        return False
+    if getattr(exc, "code", None) == 429 or getattr(exc, "status", None) == 429:
+        return True
+    text = str(exc or "").lower()
+    if "too many requests" in text:
+        return True
+    for token in ("rate limit", "ratelimit", "请求过于频繁", "请求太频繁", "限流"):
+        if token in text:
+            return True
+    for marker in ("status: 429", "status:429", "http 429", "http:429",
+                   "code 429", "code=429", "429 too many"):
+        if marker in text:
+            return True
+    return False
+
+
 def static_hash(password):
     """OpenList 登录用的密码哈希：sha256_hex(密码 + '-' + 固定盐)。"""
     return hasher.sha256_hex("%s-%s" % (password, STATIC_HASH_SALT))
@@ -276,10 +301,21 @@ class DirCache(object):
 # --------------------------------------------------------------------------
 
 class OpenlistClient(object):
+    # 限流（429 / Too Many Requests）重试：最多 3 次，退避 1.5s → 3s → 6s。
+    # 豆包驱动的报错长这样："[doubao_new] decode response failed (status: 429 Too
+    # Many Requests, ...)"，OpenList 把它当普通错误回给我们，以前直接失败 →
+    # 扫描漏目录、ensure_dir 失败、提交卡住。短暂限流下退避重试基本都能过去。
+    RATE_RETRIES = 3
+    RATE_BASE_DELAY = 1.5
+    RATE_MAX_DELAY = 8.0
+
     def __init__(self, store, log=None):
         self.store = store
         self.log = log or (lambda *a, **k: None)
         self._reauth_lock = threading.Lock()
+        # 全局限流冷却：任何一个请求撞到 429，所有工作线程一起等，避免继续猛打
+        self._throttle_lock = threading.Lock()
+        self._throttle_until = 0.0
 
     # -- 基础 --
 
@@ -434,9 +470,29 @@ class OpenlistClient(object):
                                 code=code, status=status, kind="business")
         raise OpenlistError(message, code=code, status=status, kind="business")
 
+    def _note_ratelimit(self, attempt):
+        """记一次限流并返回本轮应等待的秒数（指数退避，同时设全局冷却）。"""
+        delay = min(self.RATE_MAX_DELAY, self.RATE_BASE_DELAY * (2 ** attempt))
+        with self._throttle_lock:
+            self._throttle_until = max(self._throttle_until, time.time() + delay)
+        return delay
+
+    def _wait_cooldown(self):
+        """若正处于限流冷却期，先等它过去（最多等 RATE_MAX_DELAY 秒）。"""
+        with self._throttle_lock:
+            remaining = self._throttle_until - time.time()
+        if remaining > 0:
+            time.sleep(min(remaining, self.RATE_MAX_DELAY))
+
     def _request(self, method, api_path, query=None, json_body=None, headers=None,
-                 timeout=60, _retried=False):
-        """带 token 续期的业务请求：401 时自动重登一次再重试。"""
+                 timeout=60, _retried=False, _rate_tries=0):
+        """带 token 续期与限流退避的业务请求。
+
+        * 401 → 自动重登一次再重试
+        * 429 / Too Many Requests → 指数退避重试（最多 RATE_RETRIES 次），
+          并设置全局冷却让并发 worker 一起缓一缓，避免被上游限得更狠
+        """
+        self._wait_cooldown()
         try:
             return self._raw_request(method, api_path, query=query, json_body=json_body,
                                      headers=headers, timeout=timeout)
@@ -445,8 +501,20 @@ class OpenlistClient(object):
                 raise AuthError("登录态失效，且自动重登也失败，请重新登录")
             if not self._relogin():
                 raise AuthError("登录态失效，请重新登录")
-            return self._raw_request(method, api_path, query=query, json_body=json_body,
-                                     headers=headers, timeout=timeout)
+            return self._request(method, api_path, query=query, json_body=json_body,
+                                 headers=headers, timeout=timeout,
+                                 _retried=True, _rate_tries=_rate_tries)
+        except Exception as exc:
+            if _rate_tries < self.RATE_RETRIES and is_ratelimit_error(exc):
+                delay = self._note_ratelimit(_rate_tries)
+                self._log("OpenList 限流，%.1f 秒后重试（%d/%d）：%s：%s"
+                          % (delay, _rate_tries + 1, self.RATE_RETRIES,
+                             api_path, str(exc)[:160]))
+                time.sleep(delay)
+                return self._request(method, api_path, query=query, json_body=json_body,
+                                     headers=headers, timeout=timeout,
+                                     _retried=_retried, _rate_tries=_rate_tries + 1)
+            raise
 
     # -- 用户 / 目录 --
 
@@ -571,6 +639,26 @@ class OpenlistClient(object):
         cache = cache if cache is not None else DirCache()
         if cache.known(path):
             return
+        # 先整体查一次目标本身：目录已存在（日常绝大多数情况）就到此为止，
+        # 并把祖先路径一并标记为已知（目录存在 ⇒ 父目录必然存在）。
+        # 旧实现从最浅层逐级 fs/get：深 4 级就 4 次请求；在豆包/Chunk 这种驱动上
+        # 每次 fs/get 都可能触发上游列目录（实测 0.0~25s），几十个目录就拖成几十秒。
+        # 锁一次用完立即释放，不进下面的逐级循环，避免与并发 worker 嵌套抢锁。
+        with cache.lock_for(path):
+            if cache.known(path):
+                return
+            node = self.stat(path)
+            if node is not None:
+                if not node.get("is_dir"):
+                    raise OpenlistError("云端路径已存在且不是目录：%s" % path)
+                cache.mark(path)
+                current = path.rstrip("/")
+                while "/" in current.lstrip("/"):
+                    current = current.rpartition("/")[0]
+                    if not current or current == "/":
+                        break
+                    cache.mark(current)
+                return
         current = ""
         for part in [p for p in path.split("/") if p]:
             current += "/" + part
@@ -606,6 +694,16 @@ class OpenlistClient(object):
         if not node.get("is_dir"):
             raise OpenlistError("云端路径已存在且不是目录：%s" % path)
         return True
+
+    def rename(self, path, new_name):
+        """把 path 改名为同目录下的 new_name（POST /api/fs/rename）。
+
+        OpenList 的 Chunk 驱动 Rename 会自己补/改分块文件夹前缀（chunkObject →
+        ChunkPrefix+new_name），所以对「分块豆包」这类挂载同样可用（实测 0.27s）。
+        new_name 不能带斜杠。
+        """
+        return self._request("POST", "/api/fs/rename",
+                             json_body={"path": path, "name": new_name})
 
     def remove(self, dir_path, names):
         return self._request("POST", "/api/fs/remove", json_body={

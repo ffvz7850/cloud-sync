@@ -2250,16 +2250,16 @@ async function testQueueBackoffAndCancelling() {
   env.window.close();
 }
 
-/** 同步模式下拉不能再提供后端拒绝实现的两项（镜像同步 / 移动删除源）。 */
+/** 3.4.0：同步模式/冲突策略两项已从编辑表单移除（固定只新增 + 批量跳过不一致）。 */
 async function testSyncModeOnlyAdd() {
-  console.log("\n[同步模式只保留「只新增」]");
+  console.log("\n[编辑表单已移除同步模式 / 冲突策略]");
   const env = makeWindow();
   await flush();
   const doc = env.document;
-  const opts = Array.from(doc.querySelectorAll("#bdMode option")).map((o) => o.value);
-  eq("下拉只剩 add", opts.join(","), "add");
-  check("不再出现 full / move（后端已下线，选了也只会静默降级）",
-        opts.indexOf("full") < 0 && opts.indexOf("move") < 0);
+  check("没有同步模式下拉", !doc.getElementById("bdMode"));
+  check("没有冲突策略下拉", !doc.getElementById("bdConflict"));
+  check("「只新增」的承诺不需要再选，仍保留在表单说明里",
+        !!doc.getElementById("bdSnapshot"));
   env.window.close();
 }
 

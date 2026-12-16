@@ -73,6 +73,10 @@ class UploadQueue(object):
             tasks = data.get("tasks") if isinstance(data, dict) else None
             if isinstance(tasks, list):
                 self._tasks = [t for t in tasks if isinstance(t, dict)]
+        except FileNotFoundError:
+            # 首次运行 / 还没保存过：文件不存在是正常状态，不是「解析失败」，
+            # 更不能把 _load_failed 置位（否则后续 save() 全被拦掉）。
+            self._tasks = []
         except Exception as exc:
             # 解析失败不能静默清零：下一次 save() 会把空列表写回，原文件彻底消失。
             self._log("上传队列解析失败，已备份原文件：%s" % exc)

@@ -845,6 +845,174 @@ async function testSubmittingStateRestoresFromBackend() {
   env.window.close();
 }
 
+/** 不一致分组：显示数量 → 点击展开 → 逐条「覆盖上传 / 加命名号」。 */
+async function testMismatchGroup() {
+  console.log("\n[不一致分组]");
+  const b = makeBinding({
+    totalLocalFiles: 2,
+    files: [
+      { relPath: "photo.jpg", name: "photo.jpg", size: 100, mtime: 1700000000,
+        targets: {
+          ct_a: { status: "mismatch", cloudSize: 50, error: "", taskId: "" },
+          ct_b: { status: "mismatch", cloudSize: 60, error: "", taskId: "" },
+        } },
+      { relPath: "new.txt", name: "new.txt", size: 10, mtime: 1700000000,
+        targets: {
+          ct_a: { status: "missing", cloudSize: 0, error: "", taskId: "" },
+          ct_b: { status: "missing", cloudSize: 0, error: "", taskId: "" },
+        } },
+    ],
+  });
+  const env = makeWindow({ bindings: [b] });
+  await flush();
+  const doc = env.document;
+  const win = env.window;
+  await gotoBindings(doc, win);
+
+  btnByText(doc.querySelector("#bindList .bcard"), "文件").dispatchEvent(
+    new win.MouseEvent("click", { bubbles: true }));
+  await flush(14);
+
+  const body = doc.querySelector("#bindList .bcard .bcard-body");
+  const mmHead = body.querySelector(".bc-mm-head");
+  check("有不一致分组头", !!mmHead);
+  check("分组头标出数量 1", !!mmHead && mmHead.textContent.includes("不一致") && mmHead.textContent.includes("1"));
+  check("默认折叠，不显示逐条按钮", !body.querySelector(".mmrow"));
+  const rows = body.querySelectorAll(".bc-files .bfrow");
+  eq("主列表只列缺失的 new.txt（不一致-only 的行移出主列表）", rows.length, 1);
+  check("主列表有 new.txt", body.textContent.includes("new.txt"));
+  const allBtn = btnByText(body.querySelector(".bc-files-bar"), "全部上传");
+  check("有缺失文件时「全部上传」可用", allBtn && !allBtn.disabled);
+
+  // 点击「不一致」分组头展开
+  mmHead.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+  await flush(14);
+  const mmRows = body.querySelectorAll(".mmrow");
+  eq("展开后有 1 条不一致", mmRows.length, 1);
+  const row0 = mmRows[0];
+  check("行里显示文件名", row0.textContent.includes("photo.jpg"));
+  check("行里显示云端大小", row0.textContent.includes("50"));
+  const ow = btnByText(row0, "覆盖上传");
+  const rn = btnByText(row0, "加命名号");
+  check("有「覆盖上传」按钮", !!ow);
+  check("有「加命名号」按钮", !!rn);
+
+  ow.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+  await flush(14);
+  const call = env.backend.state.uploadCalls[0];
+  check("覆盖上传带 conflictAction=overwrite",
+        !!call && call.conflictAction === "overwrite");
+  eq("只提交该文件", call && (call.relPaths || []).join(","), "photo.jpg");
+  env.window.close();
+}
+
+/** 只有不一致、没有缺失时：「全部上传」禁用，必须逐条处理。 */
+async function testMismatchOnlyDisablesUploadAll() {
+  console.log("\n[只有不一致时全部上传禁用]");
+  const b = makeBinding({
+    totalLocalFiles: 1,
+    files: [
+      { relPath: "photo.jpg", name: "photo.jpg", size: 100, mtime: 1700000000,
+        targets: {
+          ct_a: { status: "mismatch", cloudSize: 50, error: "", taskId: "" },
+          ct_b: { status: "mismatch", cloudSize: 50, error: "", taskId: "" },
+        } },
+    ],
+  });
+  const env = makeWindow({ bindings: [b] });
+  await flush();
+  const doc = env.document;
+  const win = env.window;
+  await gotoBindings(doc, win);
+  btnByText(doc.querySelector("#bindList .bcard"), "文件").dispatchEvent(
+    new win.MouseEvent("click", { bubbles: true }));
+  await flush(14);
+  const body = doc.querySelector("#bindList .bcard .bcard-body");
+  const allBtn = btnByText(body.querySelector(".bc-files-bar"), "全部上传");
+  check("「全部上传」被禁用", !!allBtn && allBtn.disabled);
+  check("主列表没有待上传行", body.querySelectorAll(".bc-files .bfrow").length === 0);
+  check("分组头仍显示不一致 1 项",
+        body.querySelector(".bc-mm-head").textContent.includes("不一致"));
+  env.window.close();
+}
+
+/** 上传完成后的自动确认扫描：云端复制任务结束后自动触发一次扫描确认。 */
+async function testAutoConfirmScanAfterUpload() {
+  console.log("\n[上传完成后自动扫描确认]");
+  const b = makeBinding();
+  const env = makeWindow({ bindings: [b] });
+  await flush();
+  const doc = env.document;
+  const win = env.window;
+  await gotoBindings(doc, win);
+  check("页面暴露了确认扫描函数", typeof win.confirmScanAfterUpload === "function");
+  await win.confirmScanAfterUpload(b.id);
+  eq("自动调用 scan API 1 次", env.backend.state.scanCalls.length, 1);
+  eq("scan 请求带绑定 id", env.backend.state.scanCalls[0] && env.backend.state.scanCalls[0].id, b.id);
+  env.window.close();
+}
+
+/** 3.5.0：提交锁按文件夹/文件范围 —— 正在上传的文件夹按钮变灰，其他文件夹不受影响。 */
+async function testConcurrentFolderUploadLocks() {
+  console.log("\n[按文件夹范围锁定提交按钮]");
+  const t = () => ({ status: "missing", cloudSize: 0, error: "", taskId: "" });
+  const b = makeBinding({
+    cloudTargets: [{ id: "ct_a", path: "/backup", enabled: true }],
+    files: [
+      { relPath: "sub/a.txt", name: "a.txt", size: 100, mtime: 1700000000,
+        targets: { ct_a: t() } },
+      { relPath: "sub/b.txt", name: "b.txt", size: 200, mtime: 1700000000,
+        targets: { ct_a: t() } },
+      { relPath: "other/c.txt", name: "c.txt", size: 300, mtime: 1700000000,
+        targets: { ct_a: t() } },
+      { relPath: "root.txt", name: "root.txt", size: 50, mtime: 1700000000,
+        targets: { ct_a: t() } },
+    ],
+  });
+  const env = makeWindow({ bindings: [b] });
+  await flush();
+  const doc = env.document;
+  const win = env.window;
+  await gotoBindings(doc, win);
+  btnByText(doc.querySelector("#bindList .bcard"), "文件").dispatchEvent(
+    new win.MouseEvent("click", { bubbles: true }));
+  await flush(14);
+
+  const folderRows = [...doc.querySelectorAll("#bindList .bcard .bfrow.bf-folder")];
+  const subRow = folderRows.find((r) => r.textContent.includes("sub"));
+  const otherRow = folderRows.find((r) => r.textContent.includes("other"));
+  const subBtn = btnByText(subRow, "一键上传");
+  const otherBtn = btnByText(otherRow, "一键上传");
+  check("两个文件夹都有「一键上传」", !!subBtn && !!otherBtn);
+
+  // 点 sub 文件夹上传（请求挂着，模拟还在提交）
+  env.backend.state.heldPaths.add("api/bindings/upload");
+  subBtn.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+  await flush(8);
+  eq("点击后发出提交请求", env.backend.state.uploadCalls.length, 1);
+
+  check("被点的文件夹按钮已禁用", subBtn.disabled === true);
+  check("被点的文件夹按钮显示提交中",
+        /提交中/.test(subBtn.textContent) && !!subBtn.querySelector(".spin"));
+  check("别的文件夹按钮不受影响（仍可点）",
+        otherBtn.disabled === false && otherBtn.textContent.trim() === "一键上传");
+  const rootRow = [...doc.querySelectorAll("#bindList .bcard .bfrow")]
+    .find((r) => r.textContent.includes("root.txt"));
+  const rootUp = rootRow && btnByText(rootRow, "上传");
+  check("根目录文件的上传按钮不受影响", !!rootUp && rootUp.disabled === false);
+
+  // 另一个文件夹仍可提交
+  otherBtn.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+  await flush(8);
+  eq("点击别的文件夹也发出提交", env.backend.state.uploadCalls.length, 2);
+  const second = env.backend.state.uploadCalls[1];
+  check("第二次只提交 other 文件夹的文件",
+        second.relPaths.length === 1 && second.relPaths[0] === "other/c.txt");
+  check("第二个文件夹按钮也变为提交中", otherBtn.disabled === true);
+  check("第一个文件夹按钮仍是提交中", subBtn.disabled === true);
+  env.window.close();
+}
+
 async function main() {
   console.log("绑定前端测试（jsdom，严格网关桩：只放行 /app/" + APP + "/）");
   const cases = [
@@ -855,14 +1023,18 @@ async function main() {
     testFormSubmit,
     testFormValidation,
     testDetailExpand,
+    testMismatchGroup,
+    testMismatchOnlyDisablesUploadAll,
     testMultiTargetStatus,
     testSingleFileUpload,
     testUploadAll,
     testUploadSelected,
     testUploadProgressAndBlockDoubleClick,
     testFolderUploadButtonLoading,
+    testConcurrentFolderUploadLocks,
     testSubmittingStateRestoresFromBackend,
     testScanButton,
+    testAutoConfirmScanAfterUpload,
     testAutoUploadSwitch,
     testPicker,
     testDeleteBinding,

@@ -55,6 +55,14 @@ CONFLICT_FLAGS = {
     CONFLICT_ABORT: {},
 }
 
+# 3.4.0：冲突策略不再是绑定级配置。批量上传固定「跳过不一致」，
+# 每个不一致文件在列表里逐个选：
+#   overwrite —— 覆盖上传（用本地文件覆盖云端同名文件）
+#   rename    —— 加命名号（把云端旧文件改名成「名称 (1).扩展名」保留，再按原名传本地）
+CONFLICT_ACTION_OVERWRITE = "overwrite"
+CONFLICT_ACTION_RENAME = "rename"
+CONFLICT_ACTIONS = (CONFLICT_ACTION_OVERWRITE, CONFLICT_ACTION_RENAME)
+
 # 仍需处理（可上传）的状态
 PENDING_STATES = (ST_MISSING, ST_MISMATCH, ST_FAILED)
 # 提交后在服务端产生、尚未定论的状态
@@ -142,6 +150,14 @@ def _now():
 _UNKNOWN = object()
 
 
+def _is_not_found_error(exc):
+    """云端「这个目录/对象不存在」错误（OpenList 业务错误或 HTTP 404）。"""
+    msg = str(exc).lower()
+    return (getattr(exc, "code", None) == 404 or getattr(exc, "status", None) == 404
+            or "not found" in msg or "no such file" in msg
+            or "cannot find" in msg or "不存在" in str(exc) or "无此" in str(exc))
+
+
 class CloudEntryLookup(object):
     """按**父目录**批量查询云端条目（替代「每个文件一次 stat」）。
 
@@ -203,6 +219,12 @@ class CloudEntryLookup(object):
         try:
             nodes = self.client.list_all(abs_dir)
         except Exception as exc:
+            # 目标目录还不存在（源有、云端还没有这个文件夹）是同步的常态：
+            # 当作空目录 → 里面每个文件判 missing，而不是记录「列云端目录失败」
+            # 并打成「扫描不完整」。以前日志里满是 object not found，且沿用旧快照
+            # 可能把已被删掉的云端目录误判成仍已同步。
+            if _is_not_found_error(exc):
+                return {}
             self._log("列云端目录失败（%s）：%s" % (abs_dir, exc))
             return None
         out = {}
@@ -231,16 +253,27 @@ class BindingStore(object):
         # 提交上传的**瞬态**进度：binding_id -> {...}。刻意不落盘 ——
         # 它是某个线程正在做的事情的镜像，重启后本来就不存在，
         # 写进 bindings.json 只会多一份会和内存打架的陈旧数据。
-        self._submit = {}
+        # 3.5.0：提交按 job 记录（同一绑定可有多个不重叠文件的并行提交）。
+        # self._submit_jobs[binding_id] = {job_id: job}
+        self._submit_jobs = {}
+        self._submit_by_id = {}
+        self._submit_seq = 0
         # 单独一把锁：这上面的更新发生在每个子目录提交完成时（高频、来自并发
         # worker），不该和扫描/落盘去抢同一把 _lock。
         self._submit_lock = threading.RLock()
+        # 串行化落盘顺序：两个并行提交同时收尾时，避免较早的快照后写入覆盖较新的
+        self._save_lock = threading.RLock()
         self._bindings = []
         self._load_failed = False    # 解析失败时置位，拒绝自动 save 空列表
         self._scan_threads = {}
         self._scan_flags = {}
         self._auto_timer = None
         self._auto_stop = threading.Event()
+        # 后台状态刷新的单飞/节流状态：列表接口只发信号、不等网络。
+        # 2026-12 线上教训：勾选上传后有一批在途文件，前端的 1.5s~2s 轮询会让
+        # /api/bindings 每次都同步去 OpenList 列目录核对在途项 → 慢、429、越刷越慢。
+        self._refresh_running = False
+        self._refresh_last_ts = 0.0
         # 全局扫描并发限制：同时最多 N 个绑定在扫描，避免多个绑定同时打同一个云盘
         self._scan_concurrency = 2
         self._scan_semaphore = threading.Semaphore(self._scan_concurrency)
@@ -256,6 +289,9 @@ class BindingStore(object):
             items = data.get("bindings") if isinstance(data, dict) else None
             if isinstance(items, list):
                 self._bindings = [b for b in items if isinstance(b, dict)]
+        except FileNotFoundError:
+            # 首次运行 / 还没有绑定数据：文件不存在是正常状态，不是「解析失败」。
+            self._bindings = []
         except Exception as exc:
             # 解析失败不能静默清零：下一次 save() 会把空列表写回，原文件彻底消失。
             # 把坏文件改名备份 + 记日志，让用户有机会恢复。
@@ -275,6 +311,14 @@ class BindingStore(object):
             if b.get("scanStatus") == SCAN_RUNNING:
                 b["scanStatus"] = SCAN_IDLE
                 b["scanError"] = ""
+            # 3.4.0 起「同步模式」「冲突策略」不再是可选项：
+            # 只新增（不删任何一端）+ 批量上传遇到不一致一律跳过（逐文件再选
+            # 覆盖上传/加命名号）。旧数据里残留的 overwrite/abort 统一迁回 skip，
+            # 否则一次「全部上传」就会把用户云端的不一致文件全盖掉。
+            if b.get("syncMode") != SYNC_ADD:
+                b["syncMode"] = SYNC_ADD
+            if b.get("conflictPolicy") != CONFLICT_SKIP:
+                b["conflictPolicy"] = CONFLICT_SKIP
 
     def save(self):
         # 加载失败且当前没有绑定 → 拒绝自动 save 空列表，避免覆盖原文件。
@@ -282,17 +326,18 @@ class BindingStore(object):
         if self._load_failed and not self._bindings:
             self._log("绑定配置曾解析失败，当前为空，拒绝自动落盘以保护原文件")
             return
-        with self._lock:
-            # 在锁内做深拷贝快照：json.dump 在锁外跑，若直接把 self._bindings
-            # 的引用交出去，并发修改会让序列化抛
-            # "dictionary changed size during iteration"，落盘静默失败。
-            payload = {"version": 1, "savedAt": _now(),
-                       "bindings": [_copy_json(b) for b in self._bindings]}
-        try:
-            config.atomic_write_json(self.path, payload)
-            self._load_failed = False    # 成功保存后清除失败标志
-        except Exception as exc:
-            self._log("绑定关系落盘失败：%s" % exc)
+        with self._save_lock:
+            with self._lock:
+                # 在锁内做深拷贝快照：json.dump 在锁外跑，若直接把 self._bindings
+                # 的引用交出去，并发修改会让序列化抛
+                # "dictionary changed size during iteration"，落盘静默失败。
+                payload = {"version": 1, "savedAt": _now(),
+                           "bindings": [_copy_json(b) for b in self._bindings]}
+            try:
+                config.atomic_write_json(self.path, payload)
+                self._load_failed = False    # 成功保存后清除失败标志
+            except Exception as exc:
+                self._log("绑定关系落盘失败：%s" % exc)
 
     # -- 提交上传的进度与幂等 --
 
@@ -309,11 +354,31 @@ class BindingStore(object):
             binding_id = binding_id[0] if binding_id else ""
         return binding_id if isinstance(binding_id, str) else str(binding_id or "")
 
-    def _submit_begin(self, binding_id):
-        """登记一次提交的开始（此刻还不知道总量，分组完成后再补）。"""
+    def _submit_claim(self, binding_id, paths):
+        """原子认领一批相对路径并登记一个提交 job，返回 job_id。
+
+        与旧实现的区别：以前一个绑定只允许一个提交线程，点 A 文件夹后 B 文件夹
+        也被一起锁死（用户实测别的文件夹也被禁）。现在按**文件**认领：两个提交
+        只要文件集合不相交就允许并行；同一文件重复提交（双击、两个标签页点、
+        文件夹与其中单个文件分别点）仍然被拒绝。
+        """
         binding_id = self._submit_key(binding_id)
+        claim = {str(p) for p in (paths or ())}
         with self._submit_lock:
-            self._submit[binding_id] = {
+            jobs = self._submit_jobs.setdefault(binding_id, {})
+            taken = set()
+            for job in jobs.values():
+                if job.get("active"):
+                    taken.update(job.get("paths") or ())
+            overlap = claim & taken
+            if overlap:
+                raise ValueError("有 %d 个文件正在提交上传，请稍候再试" % len(overlap))
+            self._submit_seq += 1
+            job_id = "%s#%d" % (binding_id, self._submit_seq)
+            job = {
+                "id": job_id,
+                "bindingId": binding_id,
+                "paths": claim,
                 "active": True,
                 "phase": SUBMIT_PREPARE,
                 "done": 0, "total": 0,
@@ -321,82 +386,59 @@ class BindingStore(object):
                 "submitted": 0, "failed": 0,
                 "message": "", "startedAt": _now(), "finishedAt": 0,
             }
+            jobs[job_id] = job
+            self._submit_by_id[job_id] = job
+            # 修剪：保留仍在进行的 + 最近 2 个已结束的（刷新后还能看到最后一次结果）
+            done_jobs = sorted(
+                ((jid, j) for jid, j in jobs.items() if not j.get("active")),
+                key=lambda pair: pair[1].get("finishedAt") or 0)
+            for jid, _j in done_jobs[:-2]:
+                jobs.pop(jid, None)
+                self._submit_by_id.pop(jid, None)
+            return job_id
 
-    def _submit_try_begin(self, binding_id):
-        """原子地「检查是否正在提交 + 登记开始」，返回是否成功。
-
-        必须在同一把锁里完成检查和登记，否则两个请求都能穿过检查
-        （TOCTOU），后者覆盖前者的进度字典，两批 fs/copy 都真的发出去。
-        """
-        binding_id = self._submit_key(binding_id)
+    def _submit_update(self, job_id, **fields):
         with self._submit_lock:
-            cur = self._submit.get(binding_id)
-            if cur and cur.get("active"):
-                return False
-            self._submit[binding_id] = {
-                "active": True,
-                "phase": SUBMIT_PREPARE,
-                "done": 0, "total": 0,
-                "files": 0, "targets": 0,
-                "submitted": 0, "failed": 0,
-                "message": "", "startedAt": _now(), "finishedAt": 0,
-            }
-            return True
+            job = self._submit_by_id.get(job_id)
+            if job is not None:
+                job.update(fields)
 
-    def _submit_update(self, binding_id, **fields):
-        binding_id = self._submit_key(binding_id)
+    def _submit_bump(self, job_id):
+        """一个目录组提交结束（无论成败）→ 进度前进一格。"""
         with self._submit_lock:
-            cur = self._submit.get(binding_id)
-            if cur is not None:
-                cur.update(fields)
+            job = self._submit_by_id.get(job_id)
+            if job is not None:
+                job["done"] = int(job.get("done") or 0) + 1
 
-    def _submit_bump(self, binding_id):
-        """一个目录组提交结束（无论成败）→ 进度前进一格。
-
-        失败的那组同样要前进：否则一次失败就让进度条永远卡在半路，
-        用户又回到「不知道还在不在跑」的状态 —— 那正是要消灭的体验。
-        """
-        binding_id = self._submit_key(binding_id)
+    def _submit_end(self, job_id, phase=SUBMIT_DONE, message=""):
         with self._submit_lock:
-            cur = self._submit.get(binding_id)
-            if cur is not None:
-                cur["done"] = int(cur.get("done") or 0) + 1
-
-    def _submit_end(self, binding_id, phase=SUBMIT_DONE, message=""):
-        binding_id = self._submit_key(binding_id)
-        with self._submit_lock:
-            cur = self._submit.get(binding_id)
-            if cur is None:
+            job = self._submit_by_id.get(job_id)
+            if job is None:
                 return
-            cur["active"] = False
-            cur["phase"] = phase
-            # 收尾时把 done 对齐到 total：最后几组的结果已经汇总完了，
-            # 不该让进度条停在 97% 这种数字上。
-            cur["done"] = max(int(cur.get("done") or 0), int(cur.get("total") or 0))
+            job["active"] = False
+            job["phase"] = phase
+            job["done"] = max(int(job.get("done") or 0), int(job.get("total") or 0))
             if message:
-                cur["message"] = message
-            cur["finishedAt"] = _now()
+                job["message"] = message
+            job["finishedAt"] = _now()
 
-    def _submit_view(self, binding_id):
-        """给前端看的提交进度快照：字段恒定齐全，调用方不必做空值判断。"""
-        binding_id = self._submit_key(binding_id)
-        with self._submit_lock:
-            cur = self._submit.get(binding_id) or {}
-            view = {
-                "active": bool(cur.get("active")),
-                "phase": cur.get("phase") or "",
-                "done": int(cur.get("done") or 0),
-                "total": int(cur.get("total") or 0),
-                "files": int(cur.get("files") or 0),
-                "targets": int(cur.get("targets") or 0),
-                "submitted": int(cur.get("submitted") or 0),
-                "failed": int(cur.get("failed") or 0),
-                "message": cur.get("message") or "",
-                "startedAt": int(cur.get("startedAt") or 0),
-                "finishedAt": int(cur.get("finishedAt") or 0),
-            }
-        # 百分比在后端算好：前端只负责画。它在提交阶段的分母是「目录组数」而不是
-        # 文件数，这个口径不该让前端去猜。
+    @staticmethod
+    def _job_view(job):
+        view = {
+            "active": bool(job.get("active")),
+            "phase": job.get("phase") or "",
+            "done": int(job.get("done") or 0),
+            "total": int(job.get("total") or 0),
+            "files": int(job.get("files") or 0),
+            "targets": int(job.get("targets") or 0),
+            "submitted": int(job.get("submitted") or 0),
+            "failed": int(job.get("failed") or 0),
+            "message": job.get("message") or "",
+            "startedAt": int(job.get("startedAt") or 0),
+            "finishedAt": int(job.get("finishedAt") or 0),
+            "jobId": job.get("id") or "",
+            "paths": sorted(job.get("paths") or ()),
+        }
         if view["total"] > 0:
             view["percent"] = min(100, int(view["done"] * 100 / view["total"]))
         else:
@@ -407,12 +449,66 @@ class BindingStore(object):
             view["elapsed"] = 0
         return view
 
-    def is_submitting(self, binding_id):
-        """该绑定是否有一次提交正在进行（前端的按钮禁用只是体验层，
-        真正的幂等闸门在 `upload_files` 开头）。"""
+    def _submit_view(self, binding_id, job_id=None):
+        """给前端看的提交进度快照（job_id 指定单个提交；不传则聚合该绑定）。"""
         binding_id = self._submit_key(binding_id)
         with self._submit_lock:
-            return bool((self._submit.get(binding_id) or {}).get("active"))
+            if job_id:
+                job = self._submit_by_id.get(job_id)
+                if job is not None and job.get("bindingId") == binding_id:
+                    return self._job_view(job)
+                return self._job_view({})
+            jobs = list((self._submit_jobs.get(binding_id) or {}).values())
+            active = [j for j in jobs if j.get("active")]
+            if not active:
+                if jobs:
+                    latest = max(jobs, key=lambda j: (j.get("finishedAt") or 0))
+                    return self._job_view(latest)
+                return self._job_view({})
+            paths = set()
+            for j in active:
+                paths.update(j.get("paths") or ())
+            phases = [j.get("phase") for j in active if j.get("phase")]
+            if SUBMIT_SENDING in phases:
+                phase = SUBMIT_SENDING
+            elif SUBMIT_FINALIZE in phases:
+                phase = SUBMIT_FINALIZE
+            else:
+                phase = phases[0] if phases else SUBMIT_PREPARE
+            msgs = [j.get("message") for j in active if j.get("message")]
+            job = {
+                "id": "",
+                "paths": paths,
+                "active": True,
+                "phase": phase,
+                "done": sum(int(j.get("done") or 0) for j in active),
+                "total": sum(int(j.get("total") or 0) for j in active),
+                "files": sum(int(j.get("files") or 0) for j in active),
+                "targets": sum(int(j.get("targets") or 0) for j in active),
+                "submitted": sum(int(j.get("submitted") or 0) for j in active),
+                "failed": sum(int(j.get("failed") or 0) for j in active),
+                "message": "；".join(msgs),
+                "startedAt": min(int(j.get("startedAt") or 0) for j in active),
+                "finishedAt": 0,
+            }
+            return self._job_view(job)
+
+    def is_submitting(self, binding_id):
+        """该绑定是否有任意提交正在进行（全局闸门/扫描用）。"""
+        binding_id = self._submit_key(binding_id)
+        with self._submit_lock:
+            jobs = self._submit_jobs.get(binding_id) or {}
+            return any(j.get("active") for j in jobs.values())
+
+    def submitting_paths(self, binding_id):
+        """正在提交中的相对路径集合（前端据此只锁对应文件夹/文件按钮）。"""
+        binding_id = self._submit_key(binding_id)
+        with self._submit_lock:
+            out = set()
+            for j in (self._submit_jobs.get(binding_id) or {}).values():
+                if j.get("active"):
+                    out.update(j.get("paths") or ())
+            return sorted(out)
 
     # -- 查询 --
 
@@ -426,6 +522,7 @@ class BindingStore(object):
             # 防重复点击形同虚设。
             for item in out:
                 item["submitting"] = self.is_submitting(item.get("id"))
+                item["submittingPaths"] = self.submitting_paths(item.get("id"))
             return out
 
     def get_binding(self, binding_id):
@@ -500,9 +597,12 @@ class BindingStore(object):
             "scanError": "",
             "files": [],
             "totalLocalFiles": 0,
-            "syncMode": self._normalize_sync_mode(data.get("syncMode")),
-            "conflictPolicy": data.get("conflictPolicy") if data.get("conflictPolicy") in CONFLICT_POLICIES
-                              else CONFLICT_SKIP,
+            # 3.4.0 起这两项不再由用户选择（编辑表单里已移除）：
+            # * syncMode 永远只新增；
+            # * conflictPolicy 固定 skip —— 批量上传遇到「不一致」跳过，逐文件到
+            #   不一致列表里选「覆盖上传」或「加命名号」。仍保留字段兼容旧客户端。
+            "syncMode": SYNC_ADD,
+            "conflictPolicy": CONFLICT_SKIP,
             "sourceSnapshot": bool(data.get("sourceSnapshot", False)),
             "snapshotVersion": SNAPSHOT_VERSION,
             "snapshot": {},
@@ -555,12 +655,9 @@ class BindingStore(object):
                 b["autoUpload"] = bool(data.get("autoUpload"))
             if "excludeNames" in data:
                 b["excludeNames"] = self._normalize_excludes(data.get("excludeNames"))
-            if "syncMode" in data:
-                b["syncMode"] = self._normalize_sync_mode(data.get("syncMode"))
-            if "conflictPolicy" in data:
-                cp = data["conflictPolicy"]
-                if cp in CONFLICT_POLICIES:
-                    b["conflictPolicy"] = cp
+            # 3.4.0：同步模式/冲突策略不再接受修改，旧值一并归位（固定 只新增 + 跳过不一致）
+            b["syncMode"] = SYNC_ADD
+            b["conflictPolicy"] = CONFLICT_SKIP
             if "sourceSnapshot" in data:
                 b["sourceSnapshot"] = bool(data["sourceSnapshot"])
                 if not b["sourceSnapshot"]:
@@ -689,15 +786,25 @@ class BindingStore(object):
         return False
 
     def can_scan(self, binding_id):
-        """扫描前置闸门：返回 (允许, 原因)。上传/提交进行中或已在扫描时不允许。"""
+        """扫描前置闸门：返回 (允许, 原因)。
+
+        只拦两种：已在扫描、或「提交线程正在跑」（`is_submitting`）。
+        以前还拦「有在途上传任务」—— 实测这个闸门太严：OpenList 任务一旦无法
+        确认，在途状态要等 QUEUED_STALE_SECONDS（30 分钟）才收敛，这期间用户点
+        扫描只会得到 400「有上传任务进行中」，看起来就是「点了没扫描」。
+        现在放行在途扫描：`_do_scan` 对在途文件本来就会保留 queued/uploading
+        并继续按任务/云端核对，不会再走 autoUpload 重复提交（PENDING_STATES
+        不含在途状态）。真正还怕重复的是提交线程本身（此时文件还是 missing），
+        所以只保留 `is_submitting` 这一条。
+        """
         with self._lock:
             b = self._find(binding_id)
             if not b:
                 return False, "绑定不存在"
             if b.get("scanStatus") == SCAN_RUNNING:
                 return False, "该同步正在扫描中"
-            if self._has_inflight_upload(b):
-                return False, "该同步有上传任务进行中，请等待完成后再扫描"
+            if self.is_submitting(binding_id):
+                return False, "该同步正在提交上传，请等待完成后再扫描"
         return True, ""
 
     def set_scan_concurrency(self, n):
@@ -1433,48 +1540,64 @@ class BindingStore(object):
     # ------------------------------------------------------------------
 
     def upload_files(self, binding_id, rel_paths=None, target_ids=None,
-                     upload_all=False):
-        """把缺失文件通过 OpenList 服务端复制提交到目标。
+                     upload_all=False, conflict_action=None):
+        """把缺失文件通过 OpenList 服务端复制提交到目标（同步调用）。
 
-        rel_paths: 指定文件（相对路径列表）；None + upload_all=True 时上传全部。
-        target_ids: 只上传到指定目标；None 时上传到所有缺失目标。
-        返回实际提交复制的文件数。
+        异步前端接口（http_api.h_bindings_upload 的 asyncMode）拆成了
+        prepare_upload()（当场认领、返回 jobId）+ 后台线程 run_prepared_upload()。
+        rel_paths / target_ids / upload_all / conflict_action 语义不变。
+        """
+        prepared = self.prepare_upload(binding_id, rel_paths=rel_paths,
+                                       target_ids=target_ids,
+                                       upload_all=upload_all,
+                                       conflict_action=conflict_action)
+        if prepared is None:
+            return None
+        job_id, b, groups, action = prepared
+        if not groups:
+            return 0
+        return self.run_prepared_upload(job_id, b, groups, action)
 
-        整个过程会持续刷新 `_submit[binding_id]`，前端据此画进度条 ——
-        这个动作可能要跑十几秒，没有进度就等于「点了没反应」。
+    def prepare_upload(self, binding_id, rel_paths=None, target_ids=None,
+                       upload_all=False, conflict_action=None):
+        """同步阶段（纯内存 + 原子认领）：返回 (job_id, b, groups, action)。
+
+        绑定不存在返回 None；有文件正被别的提交认领时抛 ValueError。
+        认领在请求线程里当场做，asyncMode 才能立刻返回 jobId，重叠提交当场被拒，
+        而不用等后台线程再默默失败。
         """
         with self._lock:
             b = self._find(binding_id)
             if not b:
                 return None
+        action = conflict_action if conflict_action in CONFLICT_ACTIONS else ""
+        groups = self._collect_upload_groups(
+            b, rel_paths=rel_paths, target_ids=target_ids,
+            upload_all=upload_all, conflict_action=action)
+        if not groups:
+            job_id = self._submit_claim(binding_id, ())
+            self._submit_end(job_id, message="没有需要上传的文件")
+            return (job_id, b, {}, action)
+        claimed = sorted({rel for items in groups.values()
+                          for rel, _tid, _name in items})
+        job_id = self._submit_claim(binding_id, claimed)
+        return (job_id, b, groups, action)
 
-        # 原子幂等闸门：检查 + 登记在同一把锁里完成，避免 TOCTOU。
-        # 前端的按钮禁用只是体验层，这里才是真正的保证：双击、
-        # 两个标签页同时点、提交期间又触发一次自动上传，都会走到这儿。
-        # 没有它，同一批文件会被重复提交（服务端白跑一遍复制，还可能
-        # 与正在进行的任务互相打架）。
-        if not self._submit_try_begin(binding_id):
-            raise ValueError("该绑定正在提交上传，请稍候再试")
-
+    def run_prepared_upload(self, job_id, b, groups, action):
         try:
-            return self._upload_files_inner(b, rel_paths=rel_paths,
-                                            target_ids=target_ids,
-                                            upload_all=upload_all)
+            return self._run_upload_job(job_id, b, groups, action)
         except Exception as exc:
-            # 异常路径也必须收尾：否则这个绑定会永久卡在「正在提交」，
-            # 此后所有上传请求都被幂等闸门挡回去 —— 一次网络抖动就废掉一个绑定。
-            self._submit_end(binding_id, phase=SUBMIT_FAILED,
+            # 异常路径也必须收尾，否则这个 job 永久 active，对应文件永远被认领。
+            self._submit_end(job_id, phase=SUBMIT_FAILED,
                              message="提交中断：%s" % exc)
             raise
 
-    def _upload_files_inner(self, b, rel_paths=None, target_ids=None,
-                            upload_all=False):
-        """`upload_files` 的正体。调用方负责 `_submit_begin` / 异常收尾。"""
-        binding_id = b.get("id")
+    def _collect_upload_groups(self, b, rel_paths=None, target_ids=None,
+                               upload_all=False, conflict_action=None):
+        """把待提交文件按 (src_dir, dst_dir) 分组。"""
         local_base = b["localPath"]
-        # 按 (src_dir, dst_dir) 分组，一次 copy 同目录多个文件
         groups = {}  # (src_dir, dst_dir) -> [(rel, tid, name)]
-
+        action = conflict_action if conflict_action in CONFLICT_ACTIONS else ""
         # 用集合匹配：对一个文件夹点「一键上传」时，这里要拿每个文件去比对传来的
         # 路径清单，列表线性查找在几千个文件时会明显卡顿（点下去像"没反应"）。
         wanted = None if rel_paths is None else {str(x) for x in rel_paths}
@@ -1491,8 +1614,18 @@ class BindingStore(object):
                 if target_ids and tid not in target_ids:
                     continue
                 ts = (f.get("targets") or {}).get(tid)
-                if not ts or ts.get("status") not in PENDING_STATES:
+                if not ts:
                     continue
+                st = ts.get("status")
+                if action:
+                    # 覆盖上传 / 加命名号：只处理「不一致」目标
+                    if st != ST_MISMATCH:
+                        continue
+                else:
+                    # 普通/批量上传：缺失、失败照常传；「不一致」一律跳过
+                    # （固定策略，逐文件到不一致列表里选覆盖或加命名号）
+                    if st not in (ST_MISSING, ST_FAILED):
+                        continue
                 parts = rel.split("/")
                 name = parts[-1]
                 sub = "/".join(parts[:-1])
@@ -1500,10 +1633,20 @@ class BindingStore(object):
                 dst_dir = target["path"].rstrip("/") + ("/" + sub if sub else "")
                 key = (src_dir, dst_dir)
                 groups.setdefault(key, []).append((rel, tid, name))
+        return groups
 
-        if not groups:
-            self._submit_end(binding_id, message="没有需要上传的文件")
-            return 0
+    def _next_conflict_name(self, dst_dir, name):
+        """给云端已存在的同名文件找一个没被占用的编号名：name (1).ext、name (2).ext…"""
+        stem, ext = os.path.splitext(name)
+        for i in range(1, 1000):
+            cand = "%s (%d)%s" % (stem, i, ext)
+            if self.client.stat(join_cloud(dst_dir, cand)) is None:
+                return cand
+        raise ValueError("找不到可用的编号名：%s" % name)
+
+    def _run_upload_job(self, job_id, b, groups, action):
+        """执行已经分好组并认领好的提交 job（网络阶段）。调用方负责异常收尾。"""
+        binding_id = b.get("id")
 
         # 分组数 = 要发多少轮「ensure_dir + copy」。把这个分母告诉前端，
         # 进度条才是有意义的（而不是永远转圈）。
@@ -1511,14 +1654,21 @@ class BindingStore(object):
         for items in groups.values():
             for _rel, tid, _name in items:
                 involved_targets.add(tid)
-        self._submit_update(binding_id, phase=SUBMIT_SENDING,
+        self._submit_update(job_id, phase=SUBMIT_SENDING,
                             total=len(groups),
                             files=sum(len(v) for v in groups.values()),
                             targets=len(involved_targets))
 
-        conflict = b.get("conflictPolicy") if b.get("conflictPolicy") in CONFLICT_POLICIES \
-            else CONFLICT_SKIP
-        flags = CONFLICT_FLAGS[conflict]
+        # 3.4.2：提交一律带 overwrite（不再传 skip_existing）。
+        # 实测根因：OpenList 的 FsCopy 只有 overwrite=true 才会跳过「逐个名字同步
+        # fs.Get 查重」；传 skip_existing 时它会在创建任何任务之前，把 names 里
+        # 每个文件串行查一遍目标是否存在（Doubao/Chunk 驱动实测缺失文件每个
+        # ~0.8 秒，31 个文件 = 25 秒，这期间 OpenList 复制列表里一个任务都没有，
+        # 界面一直在「提交中」转圈）。改用 overwrite 后同批 31 个文件 0.00 秒
+        # 返回任务。正确性由应用侧状态过滤保证：普通/批量只提交 missing/failed
+        # （mismatch 已被跳过，不会覆盖不一致文件）；加命名号会先把旧文件
+        # 改名腾出原名；覆盖上传本来就是覆盖。
+        flags = {"overwrite": True}
 
         # 逐组提交原来是**串行**的：每个子目录两次网络往返（ensure_dir + copy），
         # 选一个含三十个子目录的文件夹就是六十次串行等待 —— 这就是「点下去要等
@@ -1540,9 +1690,15 @@ class BindingStore(object):
 
         def submit_one(pair):
             """提交一个目录组。异常装进结果返回，不往上抛 ——
-            否则一次失败会中断整批（`map_concurrent` 会把它记进结果列表）。"""
+            否则一次失败会中断整批（`map_concurrent` 会把它记进结果列表）。
+
+            返回 (src_dir, dst_dir, items, renamed, rename_errors, data, exc)：
+            items 为实际送去 copy 的条目；「加命名号」时先把云端旧文件改名，
+            改名失败的条目从 items 里剔除并记进 rename_errors。"""
             _idx, ((src_dir, dst_dir), items) = pair
-            names = [it[2] for it in items]
+            renamed = []          # [(rel, tid, old_name, new_name)]
+            rename_errors = []
+            copy_items = items
             ensure_err = None
             try:
                 # ensure_dir 失败不再静默吞掉：记录日志，并在 copy 也失败时把
@@ -1554,17 +1710,35 @@ class BindingStore(object):
                 except Exception as exc:
                     ensure_err = exc
                     self._log("确保目标目录存在失败（%s）：%s；将继续尝试复制" % (dst_dir, exc))
+                if action == CONFLICT_ACTION_RENAME:
+                    # 加命名号：把云端已有的同名旧文件改成「名称 (1).扩展名」保留，
+                    # 再用原名复制本地文件。OpenList 的 copy 不支持指定目标文件名，
+                    # 所以先 rename 腾出原名 —— Chunk 驱动的 Rename 会自动处理
+                    # 分块文件夹前缀（已实测可用）。
+                    copy_items = []
+                    for it in items:
+                        rel, tid, name = it
+                        try:
+                            new_name = self._next_conflict_name(dst_dir, name)
+                            self.client.rename(join_cloud(dst_dir, name), new_name)
+                            renamed.append((rel, tid, name, new_name))
+                            copy_items.append(it)
+                        except Exception as exc:
+                            rename_errors.append("加命名号失败（%s）：%s" % (rel, exc))
+                    if not copy_items:
+                        return (src_dir, dst_dir, [], renamed, rename_errors, None, None)
+                names = [it[2] for it in copy_items]
                 data = self.client.copy(src_dir, dst_dir, names, **flags)
             except Exception as exc:
                 # copy 失败时，如果 ensure_dir 也失败了，把两个错误都报出来
                 if ensure_err is not None:
                     msg = "建目录失败(%s)，随后复制也失败：%s" % (ensure_err, exc)
                     exc = type(exc)(msg) if hasattr(exc, "__class__") else Exception(msg)
-                return (src_dir, dst_dir, items, None, exc)
+                return (src_dir, dst_dir, copy_items, renamed, rename_errors, None, exc)
             finally:
                 # 这一组无论成败都算「处理过了」，进度立刻前进一格。
-                self._submit_bump(binding_id)
-            return (src_dir, dst_dir, items, data, None)
+                self._submit_bump(job_id)
+            return (src_dir, dst_dir, copy_items, renamed, rename_errors, data, None)
 
         # 结果按输入顺序返回，汇总逻辑与串行版逐字一致 —— 这样才能保证
         # 「并发路数=1」与原来的行为完全等价（测试会两种都跑）。
@@ -1582,7 +1756,12 @@ class BindingStore(object):
                 # 正常情况下 worker 自己已经兜住了异常，这里是防意料之外的逃逸。
                 errors.append("提交线程异常：%s" % res)
                 continue
-            src_dir, dst_dir, items, data, exc = res
+            src_dir, dst_dir, items, renamed, rename_errors, data, exc = res
+            for _rel, _tid, old_name, new_name in renamed:
+                self._log("加命名号：已保留云端旧文件 %s → %s（%s）"
+                          % (old_name, new_name, dst_dir))
+            if rename_errors:
+                errors.extend(rename_errors)
             if exc is not None:
                 msg = str(exc).lower()
                 # 判断"目标已存在"：必须是明确的冲突错误，不能用 "exist" 子串
@@ -1605,19 +1784,22 @@ class BindingStore(object):
                     or "no such file" in msg
                     or "不存在" in str(exc)
                 )
-                if is_conflict and conflict != CONFLICT_ABORT:
-                    # 目标已存在且策略是跳过/覆盖（服务端未支持这两个开关时的兜底）
+                # 跳过类上传（普通/加命名号）遇到「已存在」当跳过兜底；
+                # 但「覆盖上传」被报已存在说明真的没覆盖成功，按失败报。
+                if is_conflict and action != CONFLICT_ACTION_OVERWRITE:
                     submitted += len(items)
                     for rel, tid, _name in items:
                         submitted_keys[(rel, tid)] = ""
                     continue
                 if is_conflict:
-                    errors.append("冲突（文件已存在）：%s -> %s" % (src_dir, dst_dir))
+                    errors.append("覆盖上传失败（目标仍提示已存在）：%s -> %s" % (src_dir, dst_dir))
                     continue
                 if is_not_exist:
                     errors.append("源或父目录不存在：%s -> %s: %s" % (src_dir, dst_dir, exc))
                     continue
                 errors.append("%s -> %s: %s" % (src_dir, dst_dir, exc))
+                continue
+            if not items:
                 continue
             submitted += len(items)
             task_ids = [str(tk.get("id") or "")
@@ -1633,7 +1815,7 @@ class BindingStore(object):
                 for rel, tid, _name in items:
                     submitted_keys[(rel, tid)] = ""
 
-        self._submit_update(binding_id, phase=SUBMIT_FINALIZE,
+        self._submit_update(job_id, phase=SUBMIT_FINALIZE,
                             submitted=submitted, failed=len(errors))
 
         now = _now()
@@ -1664,7 +1846,7 @@ class BindingStore(object):
             raise ValueError("复制失败：%s" % errors[0])
         # 部分失败**不算**「提交动作失败」—— 多数文件已经交出去了，失败明细放进
         # message 就够了。前端的进度条因此不会因为一个子目录出错就整条变红。
-        self._submit_end(binding_id,
+        self._submit_end(job_id,
                          message=("%d 个目录提交失败：%s" % (len(errors), errors[0]))
                                  if errors else "")
         return submitted
@@ -1687,11 +1869,150 @@ class BindingStore(object):
     # 状态刷新（前端轮询时调用）
     # ------------------------------------------------------------------
 
+    def _apply_task_states(self, jobs, tasks):
+        """第一轮：只用 OpenList 任务状态推进在途项，**完全不访问云端**。
+
+        OpenList 任务还在 undone（排队/运行）或已明确 failed 时，结论已定，不必去
+        列云端目录。以前 refresh_statuses / list_binding_tasks 对**所有**在途项先
+        `_build_lookups` 批量列目录，上传几十上百个文件后，列表每 1.5~2 秒轮询一次
+        就打一轮 fs/list；碰上豆包 429，一次请求能卡十几秒，页面看起来就"特别慢"。
+
+        返回 (cloud_jobs, changed)：
+          cloud_jobs —— 必须回云端核对实际内容的 [(f, b, tid, live)]（任务成功/被清理/列表拉不到）
+          changed    —— 本轮是否已改过内存里的状态
+        """
+        cloud_jobs = []
+        changed = False
+        with self._lock:
+            for f, b, tid, _ts in jobs:
+                live = (f.get("targets") or {}).get(tid)
+                if not live or live.get("status") not in IN_FLIGHT_STATES:
+                    continue
+                task_id = live.get("taskId") or ""
+                bucket, tk = (None, None)
+                if tasks is not None and task_id:
+                    bucket, tk = self._find_task(tasks, task_id)
+                if bucket == "undone":
+                    state = int(tk.get("state") or 0)
+                    new = dict(live)
+                    new["status"] = ST_UPLOADING if state >= 1 else ST_QUEUED
+                    new["progress"] = tk.get("progress") or 0
+                    if new != live:
+                        f["targets"][tid] = new
+                        changed = True
+                    continue
+                if bucket == "done":
+                    state = int(tk.get("state") or 0)
+                    if state in openlist.TASK_STATE_FAILED:
+                        new = dict(live)
+                        new.update(status=ST_FAILED, taskId="",
+                                   error=tk.get("error")
+                                   or "OpenList 复制任务失败（state=%d）" % state)
+                        if new != live:
+                            f["targets"][tid] = new
+                            changed = True
+                        continue
+                    if state != openlist.TASK_STATE_SUCCEEDED:
+                        new = dict(live)
+                        new["status"] = ST_UPLOADING
+                        new["progress"] = tk.get("progress") or 0
+                        if new != live:
+                            f["targets"][tid] = new
+                            changed = True
+                        continue
+                # 任务成功 / 找不到 / 拉不到任务列表 → 必须回云端确认大小
+                cloud_jobs.append((f, b, tid, live))
+        return cloud_jobs, changed
+
+    def _resolve_cloud_jobs(self, cloud_jobs, tasks):
+        """第二轮：对需要云端定论的在途项，按目标目录批量核对。返回是否 changed。"""
+        if not cloud_jobs:
+            return False
+        pairs = []
+        for f, b, tid, _live in cloud_jobs:
+            target = next((t for t in b.get("cloudTargets", [])
+                           if t.get("id") == tid), None)
+            if target is not None:
+                pairs.append((f.get("relPath") or "", target))
+        lookups = self._build_lookups(pairs)
+        changed = False
+        with self._lock:
+            for f, b, tid, _live in cloud_jobs:
+                target = next((t for t in b.get("cloudTargets", [])
+                               if t.get("id") == tid), None)
+                if target is None:
+                    continue
+                # 状态可能已被别的请求改过，以锁内的当前值为准
+                live = (f.get("targets") or {}).get(tid)
+                if not live or live.get("status") not in IN_FLIGHT_STATES:
+                    continue
+                new_ts = self._resolve_inflight(f, target, live, tasks,
+                                                lookup=self._lookup_for(lookups, target))
+                if new_ts != live:
+                    f["targets"][tid] = new_ts
+                    changed = True
+        return changed
+
+    def _has_inflight_jobs(self, binding_id=None):
+        with self._lock:
+            targets = self._bindings if binding_id is None else \
+                [b for b in self._bindings if b.get("id") == binding_id]
+            for b in targets:
+                for f in b.get("files", []):
+                    for ts in (f.get("targets") or {}).values():
+                        if ts.get("status") in IN_FLIGHT_STATES:
+                            return True
+        return False
+
+    def refresh_statuses_async(self, binding_id=None, min_interval=1.5):
+        """后台刷新在途状态（单飞 + 节流），**立刻返回、不阻塞列表接口**。
+
+        前端的绑定列表/扫描轮询每 1.5~2 秒就要一次 `/api/bindings`；没有在途项时
+        不做事，有在途项时最多每 `min_interval` 秒起一个后台线程，且同一时刻只有
+        一个刷新在跑 —— 避免多个请求叠在一起把 OpenList 打成 429。
+        """
+        if not self._has_inflight_jobs(binding_id):
+            return
+        now = _now()
+        with self._lock:
+            if self._refresh_running:
+                return
+            if now - (self._refresh_last_ts or 0) < min_interval:
+                return
+            self._refresh_last_ts = now
+            self._refresh_running = True
+
+        def _run():
+            try:
+                self.refresh_statuses(binding_id)
+            except Exception as exc:
+                self._log("后台刷新绑定状态失败：%s" % exc)
+            finally:
+                with self._lock:
+                    self._refresh_running = False
+
+        threading.Thread(target=_run, daemon=True, name="binding-refresh").start()
+
+    @staticmethod
+    def _refresh_scan_stats(b):
+        """在途项被任务/云端推进后，就地重算扫描统计。
+
+        以前只有扫描结束才写 scanStats：上传任务全部落定后，「待处理」按状态
+        实时算是 0 了，但卡片上的「缺失 N」还是上次扫描的旧数（实测提示 8 个
+        缺失，再手动扫一次才消失）。这里让统计跟着状态一起收敛。
+        """
+        total = int(b.get("totalLocalFiles") or 0)
+        if b.get("scanStatus") == SCAN_DONE and total:
+            b["scanStats"] = BindingStore._calc_scan_stats(b.get("files") or [], total)
+
     def refresh_statuses(self, binding_id=None):
         """同步所有绑定文件的复制状态，返回更新后的绑定。
 
         网络请求一律在锁外、且每轮只拉一次任务列表 —— 之前是「持锁 + 每个目标
         各拉一次」，绑定一多就把整个接口堵住。
+
+        两轮推进：先只按 OpenList 任务状态（零云端请求）处理仍在排队/运行的任务，
+        只有任务已结束或查不到时才回云端核对（按目标目录批量）。
         """
         with self._lock:
             targets = self._bindings if binding_id is None else \
@@ -1707,32 +2028,14 @@ class BindingStore(object):
             return self.get_binding(binding_id) if binding_id else self.list_bindings()
 
         tasks = self._fetch_tasks()
-        # 待核对的文件按目标目录批量预取：这一步在锁外做，避免逐文件 stat
-        pairs = []
-        for f, b, tid, _ts in jobs:
-            target = next((t for t in b.get("cloudTargets", [])
-                           if t.get("id") == tid), None)
-            if target is not None:
-                pairs.append((f.get("relPath") or "", target))
-        lookups = self._build_lookups(pairs)
-        changed = False
-        with self._lock:
-            for f, b, tid, ts in jobs:
-                target = next((t for t in b.get("cloudTargets", [])
-                               if t.get("id") == tid), None)
-                if target is None:
-                    continue
-                # 状态可能已被别的请求改过，以锁内的当前值为准
-                live = (f.get("targets") or {}).get(tid)
-                if not live or live.get("status") not in IN_FLIGHT_STATES:
-                    continue
-                new_ts = self._resolve_inflight(f, target, live, tasks,
-                                                lookup=self._lookup_for(lookups, target))
-                if new_ts != live:
-                    f["targets"][tid] = new_ts
-                    changed = True
-            if changed:
-                self.save()
+        cloud_jobs, changed = self._apply_task_states(jobs, tasks)
+        if self._resolve_cloud_jobs(cloud_jobs, tasks):
+            changed = True
+        if changed:
+            with self._lock:
+                for b in self._bindings:
+                    self._refresh_scan_stats(b)
+            self.save()
         if binding_id:
             return self.get_binding(binding_id)
         return self.list_bindings()
@@ -1752,7 +2055,7 @@ class BindingStore(object):
         # 只保留最近 50 条
         b["taskHistory"] = hist[-50:]
 
-    def get_progress(self, binding_id, submit_only=False):
+    def get_progress(self, binding_id, submit_only=False, job_id=None):
         """查询绑定上传的进度。
 
         submit_only=True 时**只**返回「提交阶段」的进度，且不发任何网络请求 ——
@@ -1762,7 +2065,7 @@ class BindingStore(object):
         # 查询参数经 `parse_qs` 解析后是 list，先规整 —— 否则 `_find` 永远查不到，
         # 接口会一直返回 progress:null，前端那个进度轮询等于白转。
         binding_id = self._submit_key(binding_id)
-        submit = self._submit_view(binding_id)
+        submit = self._submit_view(binding_id, job_id=job_id)
         if submit_only:
             return {"running": [], "hasActive": False, "error": "",
                     "submit": submit}
@@ -1809,36 +2112,17 @@ class BindingStore(object):
         # 列表里，只是不需要再去拉任务列表、也不必批量核对云端（省一次请求）。
         if jobs:
             tasks = self._fetch_tasks()
-            # 关键：待核对的文件按目标目录批量预取。这个接口是传输列表每 2 秒轮询的
-            # 热路径，逐文件 stat 会让「刚点完一键上传」的那几秒直接卡住。
-            pairs = []
-            for f, b, tid, _ts in jobs:
-                target = next((t for t in b.get("cloudTargets", [])
-                               if t.get("id") == tid), None)
-                if target is not None:
-                    pairs.append((f.get("relPath") or "", target))
-            lookups = self._build_lookups(pairs)
-        else:
-            tasks = {}
-            lookups = {}
-        changed = False
-        with self._lock:
-            for f, b, tid, ts in jobs:
-                target = next((t for t in b.get("cloudTargets", [])
-                               if t.get("id") == tid), None)
-                if target is None:
-                    continue
-                live = (f.get("targets") or {}).get(tid)
-                if not live or live.get("status") not in IN_FLIGHT_STATES:
-                    continue
-                new_ts = self._resolve_inflight(f, target, live, tasks,
-                                                lookup=self._lookup_for(lookups, target))
-                if new_ts != live:
-                    f["targets"][tid] = new_ts
-                    changed = True
+            # 这个接口是传输列表每 2 秒轮询的热路径：先只按任务状态推进，
+            # 只有任务已结束/查不到时才回云端按目录批量核对（见 _apply_task_states）。
+            cloud_jobs, changed = self._apply_task_states(jobs, tasks)
+            if self._resolve_cloud_jobs(cloud_jobs, tasks):
+                changed = True
             if changed:
+                with self._lock:
+                    for b in self._bindings:
+                        self._refresh_scan_stats(b)
                 self.save()
-
+        with self._lock:
             result = []
             finished = []
             for b in self._bindings:

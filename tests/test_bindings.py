@@ -59,6 +59,7 @@ class BindingFakeClient(object):
         self.list_calls = []      # 每次 list_all 的路径（性能回归用）
         self.stat_calls = []      # 每次 stat 的路径（性能回归用）
         self.mkdir_calls = []     # 每次 mkdir 的路径（并发去重回归用）
+        self.rename_calls = []    # [(path, new_name)]（加命名号）
         self.task_fetches = 0     # list_tasks 被真正调用了几次（缓存回归用）
 
     def list_all(self, path, meta=None):
@@ -86,11 +87,11 @@ class BindingFakeClient(object):
                 "write": True, "provider": "fake"}
 
     def ensure_dir(self, path, cache=None):
-        """与真实实现**同构**：逐级从浅到深、每级各自加锁；带共享缓存。
+        """与真实实现**同构**：先整体查目标（存在即 1 次请求 + 标记祖先），
+        不存在再从浅到深逐级建；每级各自加锁、带共享缓存。
 
         刻意不写成空实现。空实现测不出「一次提交到底发了多少次请求」，
-        而那正是「提交慢」的主因 —— 实测提交 30 个子目录 / 120 个文件时发了
-        156~177 次请求（其中 54 次 stat + 18 次 mkdir 是纯重复）。
+        而那正是「提交慢」的主因。
         """
         path = (path or "/").strip()
         if not path or path == "/":
@@ -98,6 +99,22 @@ class BindingFakeClient(object):
         cache = cache if cache is not None else openlist.DirCache()
         if cache.known(path):
             return
+        with cache.lock_for(path):
+            if cache.known(path):
+                return
+            node = self.stat(path)
+            if node is not None:
+                if not node.get("is_dir"):
+                    raise openlist.OpenlistError(
+                        "云端路径已存在且不是目录：%s" % path)
+                cache.mark(path)
+                current = path.rstrip("/")
+                while "/" in current.lstrip("/"):
+                    current = current.rpartition("/")[0]
+                    if not current or current == "/":
+                        break
+                    cache.mark(current)
+                return
         current = ""
         for part in [p for p in path.split("/") if p]:
             current += "/" + part
@@ -152,6 +169,17 @@ class BindingFakeClient(object):
         if not self.tasks_supported:
             return None
         return self.task_list
+
+    def rename(self, path, new_name):
+        """与 OpenList /api/fs/rename 同构：改树里的节点名，原路径即消失。"""
+        self.rename_calls.append((path, new_name))
+        parent, _, old_name = (path or "").rstrip("/").rpartition("/")
+        siblings = self.tree.setdefault(parent or "/", [])
+        node = next((n for n in siblings if n.get("name") == old_name), None)
+        if node is None:
+            raise openlist.OpenlistError("object not found: %s" % path)
+        node["name"] = new_name
+        return {}
 
     def copy(self, src_dir, dst_dir, names, **kw):
         # 回调在真正提交之前触发：进度回归测试靠它采样「提交进行中」的快照。
@@ -736,26 +764,108 @@ def target_state(store, bid, rel):
     return list(f["targets"].values())[0]
 
 
-class ConflictFlagTest(unittest.TestCase):
-    """冲突策略必须真的传给服务端，而不是只写进历史。"""
+class ConflictHandlingTest(unittest.TestCase):
+    """3.4.0：不再有绑定级冲突策略。
 
-    def _upload_with_policy(self, policy):
-        ctx, store, bid = ready_ctx(files={"a.txt": 100})
-        store.update_binding(bid, {"conflictPolicy": policy})
-        store.upload_files(bid, rel_paths=["a.txt"])
-        return ctx
+    * 同步模式/冲突策略固定（只新增 + 跳过不一致），旧值迁回 skip；
+    * 批量上传只传缺失/失败，不一致文件一律跳过；
+    * 逐文件 conflict_action=overwrite 覆盖上传 / rename 加命名号。
+    """
 
-    def test_skip_passes_skip_existing(self):
-        ctx = self._upload_with_policy("skip")
-        self.assertEqual(ctx._client.copies[0][3], {"skip_existing": True})
+    def _mismatch_ctx(self, extra_cloud=None):
+        # 源 a.txt=100；云端 /backup/a.txt=50 → mismatch
+        cloud = {"a.txt": 50}
+        cloud.update(extra_cloud or {})
+        ctx, store, bid = ready_ctx(files={"a.txt": 100}, target_cloud=cloud)
+        return ctx, store, bid
 
-    def test_overwrite_passes_overwrite(self):
-        ctx = self._upload_with_policy("overwrite")
+    def test_batch_upload_skips_mismatch(self):
+        ctx, store, bid = ready_ctx(files={"a.txt": 100, "b.txt": 200},
+                                    target_cloud={"a.txt": 50})
+        store.upload_files(bid, upload_all=True)
+        copied = [n for c in ctx._client.copies for n in c[2]]
+        self.assertEqual(copied, ["b.txt"],
+                         "批量上传只该传缺失的 b.txt；不一致的 a.txt 必须跳过")
+        self.assertEqual(target_state(store, bid, "a.txt")["status"], "mismatch")
+        self.assertEqual(ctx._client.copies[0][3], {"overwrite": True},
+                         "提交不走 skip_existing：OpenList 会逐文件同步查重，任务迟迟不出现")
+
+    def test_legacy_policy_forced_to_skip(self):
+        ctx, store, bid = self._mismatch_ctx()
+        store.update_binding(bid, {"conflictPolicy": "overwrite", "syncMode": "full"})
+        b = store.get_binding(bid)
+        self.assertEqual(b["conflictPolicy"], "skip")
+        self.assertEqual(b["syncMode"], "add")
+        store.upload_files(bid, upload_all=True)
+        self.assertEqual(ctx._client.copies, [],
+                         "旧数据里的 overwrite 不得再让「全部上传」覆盖不一致文件")
+
+    def test_load_migrates_legacy_policy(self):
+        ctx, store, bid = self._mismatch_ctx()
+        b = store._find(bid)
+        b["conflictPolicy"] = "overwrite"
+        b["syncMode"] = "mirror"
+        store.save()
+        reloaded = bindings_mod.BindingStore(ctx._client, path=store.path)
+        got = reloaded.get_binding(bid)
+        self.assertEqual(got["conflictPolicy"], "skip")
+        self.assertEqual(got["syncMode"], "add")
+
+    def test_overwrite_action_uploads_mismatch(self):
+        ctx, store, bid = self._mismatch_ctx()
+        n = store.upload_files(bid, rel_paths=["a.txt"], conflict_action="overwrite")
+        self.assertEqual(n, 1)
+        c = ctx._client.copies
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0][2], ["a.txt"])
+        self.assertEqual(c[0][3], {"overwrite": True})
+        self.assertEqual(target_state(store, bid, "a.txt")["status"], "queued")
+
+    def test_rename_action_renames_cloud_old_and_uploads(self):
+        ctx, store, bid = self._mismatch_ctx()
+        n = store.upload_files(bid, rel_paths=["a.txt"], conflict_action="rename")
+        self.assertEqual(n, 1)
+        client = ctx._client
+        self.assertEqual(client.rename_calls, [("/backup/a.txt", "a (1).txt")],
+                         "应把云端旧文件改名为「名称 (1).扩展名」保留")
+        # 旧文件已腾出原名：copy 用原名 a.txt，带 overwrite 立刻建任务
+        self.assertEqual(client.copies[0][2], ["a.txt"])
+        self.assertEqual(client.copies[0][3], {"overwrite": True})
+        self.assertEqual(target_state(store, bid, "a.txt")["status"], "queued")
+
+    def test_rename_picks_next_free_number(self):
+        ctx, store, bid = self._mismatch_ctx(extra_cloud={"a (1).txt": 10})
+        store.upload_files(bid, rel_paths=["a.txt"], conflict_action="rename")
+        self.assertEqual(ctx._client.rename_calls[0][1], "a (2).txt",
+                         "a (1).txt 已存在时应顺延到 a (2).txt")
+
+    def test_conflict_action_only_touches_mismatch_targets(self):
+        ctx, store, bid = ready_ctx(files={"a.txt": 100},
+                                    target_cloud={"a.txt": 50})
+        # b.txt 缺失但不在 relPaths 里；overwrite 只作用于指定文件的不一致目标
+        store.upload_files(bid, rel_paths=["a.txt"], conflict_action="overwrite")
+        names = [n for c in ctx._client.copies for n in c[2]]
+        self.assertEqual(names, ["a.txt"])
         self.assertEqual(ctx._client.copies[0][3], {"overwrite": True})
 
-    def test_abort_passes_no_flags(self):
-        ctx = self._upload_with_policy("abort")
-        self.assertEqual(ctx._client.copies[0][3], {})
+    def test_rename_skips_copy_when_rename_fails(self):
+        ctx, store, bid = self._mismatch_ctx()
+        # 让 rename 抛错（模拟权限不足/对象不存在）：不能继续 copy 同名文件
+        def boom(path, new_name):
+            raise openlist.OpenlistError("rename denied")
+        ctx._client.rename = boom
+        with self.assertRaises(ValueError) as cm:
+            store.upload_files(bid, rel_paths=["a.txt"], conflict_action="rename")
+        self.assertIn("加命名号失败", str(cm.exception))
+        self.assertEqual(ctx._client.copies, [])
+        self.assertEqual(target_state(store, bid, "a.txt")["status"], "mismatch")
+
+    def test_api_rejects_unknown_conflict_action(self):
+        ctx, store, bid = self._mismatch_ctx()
+        ctx._bindings = store
+        status, data = jcall(ctx, "POST", "/api/bindings/upload", {
+            "id": bid, "relPaths": ["a.txt"], "conflictAction": "bogus"})
+        self.assertEqual(status, 400)
 
 
 class TaskIdClaimTest(unittest.TestCase):
@@ -1634,13 +1744,22 @@ class DirEnsureRequestCountTest(unittest.TestCase):
         self.assertLessEqual(len(client.mkdir_calls), 40)
 
     def test_parent_lookup_shared_across_siblings(self):
-        """同父目录下的兄弟目录，父级只查一次。"""
+        """目标已存在时：每个目录只查一次，父级一次都不用查。
+
+        实现改成「先整体查目标本身」后，目录存在就一步到位，并把祖先路径标记为
+        已知；这里钉住父级不会被重复查询，且每个路径最多 stat 一次。
+        """
         client = BindingFakeClient(tree=cloud_dirs_tree(2, 3))
         cache = openlist.DirCache()
         client.ensure_dir("/backup/d0/s0", cache)
         client.ensure_dir("/backup/d0/s1", cache)
-        self.assertEqual(client.stat_calls.count("/backup"), 1)
-        self.assertEqual(client.stat_calls.count("/backup/d0"), 1)
+        self.assertEqual(client.stat_calls.count("/backup"), 0)
+        self.assertEqual(client.stat_calls.count("/backup/d0"), 0)
+        self.assertEqual(len(client.stat_calls), 2,
+                         "两个已存在的目录各一次 stat，共 2 次；父级由缓存直接认定存在")
+        for p in set(client.stat_calls):
+            self.assertEqual(client.stat_calls.count(p), 1,
+                             "同一路径不该查第二遍")
 
     def test_cache_short_circuits_second_call(self):
         client = BindingFakeClient(tree=cloud_dirs_tree(1, 1))
@@ -1701,6 +1820,214 @@ class SubmitQuietTest(unittest.TestCase):
                          "连任务列表都不必拉：这一轮没有需要核对的文件")
         self.assertGreater(seen.get("rows"), 0,
                            "但列表照常显示，用户得看得到它正在传")
+
+
+class InflightRefreshFastTest(unittest.TestCase):
+    """在途任务刷新不许打云端（2026-12 手机端"列表很慢/点了没扫描"的根因回归）。"""
+
+    def _ready(self, state=1):
+        ctx, store, bid = ready_ctx(copy_tasks=["t1"], tasks_supported=True)
+        store.upload_files(bid, rel_paths=["a.txt"])
+        ctx._client.task_list = {
+            "undone": [{"id": "t1", "name": "a.txt", "state": state, "progress": 30}],
+            "done": [],
+        }
+        return ctx, store, bid
+
+    def _counts(self, ctx):
+        c = ctx._client
+        return len(c.list_calls), len(c.stat_calls), c.task_fetches
+
+    def test_refresh_running_task_no_cloud(self):
+        ctx, store, bid = self._ready(state=1)
+        before = self._counts(ctx)
+        store.refresh_statuses()
+        self.assertEqual(self._counts(ctx)[:2], before[:2],
+                         "任务仍在 OpenList 里运行，不该去列云端目录/逐文件 stat")
+        st = target_state(store, bid, "a.txt")
+        self.assertEqual(st["status"], "uploading")
+        self.assertEqual(st["progress"], 30)
+
+    def test_refresh_queued_task_stays_queued_no_cloud(self):
+        ctx, store, bid = self._ready(state=0)
+        before = self._counts(ctx)
+        store.refresh_statuses()
+        self.assertEqual(self._counts(ctx)[:2], before[:2])
+        self.assertEqual(target_state(store, bid, "a.txt")["status"], "queued")
+
+    def test_list_binding_tasks_running_task_no_cloud(self):
+        ctx, store, bid = self._ready(state=1)
+        before = self._counts(ctx)
+        rows = store.list_binding_tasks()
+        self.assertEqual(self._counts(ctx)[:2], before[:2],
+                         "传输列表轮询也不该为运行中的任务去列云端")
+        self.assertTrue(any(r.get("status") == "uploading" for r in rows))
+
+    def test_scan_allowed_while_inflight(self):
+        """在途上传不再拦扫描（以前会 400，看着像「点了没扫描」）。"""
+        ctx, store, bid = self._ready(state=1)
+        ok, reason = store.can_scan(bid)
+        self.assertTrue(ok, "在途任务不该阻止扫描：%s" % reason)
+
+    def test_list_endpoint_does_not_wait_for_refresh(self):
+        """列表接口只触发后台刷新，自己立刻返回（慢刷新也不影响响应时间）。"""
+        ctx, store, bid = self._ready(state=1)
+        orig = store.refresh_statuses
+        def slow(*a, **k):
+            time.sleep(0.8)
+            return orig(*a, **k)
+        store.refresh_statuses = slow
+        ctx._bindings = store
+        t0 = time.time()
+        status, data = jcall(ctx, "GET", "/api/bindings")
+        dt = time.time() - t0
+        self.assertEqual(status, 200)
+        self.assertLess(dt, 0.5, "列表接口等了后台刷新（%.2fs）" % dt)
+        time.sleep(0.9)   # 等后台线程收尾，避免污染后续用例
+
+    def test_detail_does_not_ship_snapshot(self):
+        """detail 里不再带 snapshot（实测备份绑定 3.6 MB，前端完全不用）。"""
+        ctx, store, bid = self._ready(state=1)
+        b = store._find(bid)
+        b["snapshot"] = {"a/b.txt": {"size": 1, "targets": {}}}
+        ctx._bindings = store
+        status, data = jcall(ctx, "GET", "/api/bindings/detail?id=" + bid)
+        self.assertEqual(status, 200)
+        self.assertNotIn("snapshot", data["binding"],
+                         "detail 返回了 snapshot，展开卡片会拖几 MB 过网关")
+        self.assertIn("files", data["binding"])
+
+    def test_scan_stats_refreshed_when_tasks_finish(self):
+        """上传任务完成后卡片上的缺失/待处理数字要跟着清零，不能等手动再扫。"""
+        ctx, store, bid = ready_ctx(files={"a.txt": 100}, copy_tasks=["t1"],
+                                    tasks_supported=True)
+        before = store.get_binding(bid)["scanStats"]
+        self.assertEqual(before["pending"], 1)
+        self.assertEqual(before["missing"], 1)
+        store.upload_files(bid, rel_paths=["a.txt"])
+        ctx._client.task_list = {"undone": [],
+                                 "done": [{"id": "t1", "state": 2}]}
+        ctx._client.stats["/backup/a.txt"] = {
+            "name": "a.txt", "is_dir": False, "size": 100}
+        store.refresh_statuses(bid)
+        b = store.get_binding(bid)
+        self.assertEqual(target_state(store, bid, "a.txt")["status"], "uploaded")
+        self.assertEqual(b["scanStats"]["pending"], 0)
+        self.assertEqual(b["scanStats"]["missing"], 0)
+        self.assertEqual(b["scanStats"]["synced"], 1)
+
+    def test_list_binding_tasks_also_refreshes_scan_stats(self):
+        ctx, store, bid = ready_ctx(files={"a.txt": 100}, copy_tasks=["t1"],
+                                    tasks_supported=True)
+        store.upload_files(bid, rel_paths=["a.txt"])
+        ctx._client.task_list = {"undone": [],
+                                 "done": [{"id": "t1", "state": 2}]}
+        ctx._client.stats["/backup/a.txt"] = {
+            "name": "a.txt", "is_dir": False, "size": 100}
+        store.list_binding_tasks()
+        self.assertEqual(store.get_binding(bid)["scanStats"]["pending"], 0)
+
+
+class MissingBindingFileTest(unittest.TestCase):
+    """首次运行还没有 bindings.json 时不该报「解析失败」也不该阻止首次保存。"""
+
+    def test_missing_file_not_parse_error(self):
+        ctx = make_ctx()
+        missing = os.path.join(os.environ["TRIM_PKGVAR"], "no_bindings_yet.json")
+        logs = []
+        store = bindings_mod.BindingStore(ctx._client, path=missing, log=logs.append)
+        self.assertEqual(store.list_bindings(), [])
+        self.assertFalse(store._load_failed)
+        self.assertEqual([x for x in logs if "解析失败" in x], [])
+        store.save()
+        self.assertTrue(os.path.exists(missing))
+
+
+class MissingTargetDirTest(unittest.TestCase):
+    """目标端还没有这个子目录：= 空目录 → 文件判 missing，不是「扫描不完整」。"""
+
+    def test_missing_target_dir_is_empty_not_error(self):
+        ctx, store, bid = ready_ctx(files={"sub/a.txt": 100})
+        store.update_binding(bid, {"sourceSnapshot": True})
+        store.start_scan(bid, background=False)          # 首次建立快照
+        logs = []
+        store._log = logs.append
+        ctx._client.scan_errors["/backup/sub"] = (
+            "failed get objs: failed get dir: object not found")
+        store.start_scan(bid, background=False)          # 快照扫描走 CloudEntryLookup
+        b = store.get_binding(bid)
+        st = target_state(store, bid, "sub/a.txt")
+        self.assertEqual(st["status"], "missing")
+        self.assertEqual(st["error"], "")
+        self.assertEqual(b.get("scanWarning", ""), "")
+        self.assertFalse([x for x in logs if "列云端目录失败" in x],
+                         "目标子目录不存在不该记为列目录失败")
+
+
+class ConcurrentScopeSubmitTest(unittest.TestCase):
+    """3.5.0：提交锁按文件认领 —— 不同文件夹可并行；重叠范围仍拒绝。"""
+
+    def test_disjoint_submits_concurrent_and_overlap_rejected(self):
+        ctx, store, bid = ready_ctx(files={"a.txt": 100, "sub/b.txt": 200})
+        entered = threading.Event()
+        gate = threading.Event()
+
+        def hook(src, dst, names):
+            if "a.txt" in names:
+                entered.set()
+                gate.wait(5)
+        ctx._client.on_copy = hook
+        err = []
+        t = threading.Thread(target=lambda: self._run_capture(
+            err, lambda: store.upload_files(bid, rel_paths=["a.txt"])))
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5), "第一个提交没进到 copy")
+            # 另一个文件夹的文件可以同时提交，不再被整绑定锁挡住
+            n = store.upload_files(bid, rel_paths=["sub/b.txt"])
+            self.assertEqual(n, 1)
+            row = next(r for r in store.list_bindings() if r["id"] == bid)
+            self.assertTrue(row["submitting"])
+            self.assertEqual(row["submittingPaths"], ["a.txt"],
+                             "只暴露正在提交的路径，前端据此只锁对应文件夹")
+            # 同一文件重复提交仍被拒绝，全量上传（包含 a.txt）也被拒绝
+            with self.assertRaises(ValueError) as cm:
+                store.upload_files(bid, rel_paths=["a.txt"])
+            self.assertIn("正在提交", str(cm.exception))
+            with self.assertRaises(ValueError):
+                store.upload_files(bid, upload_all=True)
+        finally:
+            gate.set()
+            t.join(5)
+        self.assertEqual(err, [])
+        self.assertFalse(t.is_alive())
+        row = next(r for r in store.list_bindings() if r["id"] == bid)
+        self.assertFalse(row["submitting"])
+        self.assertEqual(row["submittingPaths"], [])
+        names = [n for c in ctx._client.copies for n in c[2]]
+        self.assertIn("a.txt", names)
+        self.assertIn("b.txt", names)
+
+    def test_job_progress_view_by_id(self):
+        ctx, store, bid = ready_ctx(files={"a.txt": 100})
+        job_id = store._submit_claim(bid, ["a.txt"])
+        view = store.get_progress(bid, submit_only=True, job_id=job_id)["submit"]
+        self.assertTrue(view["active"])
+        self.assertEqual(view["paths"], ["a.txt"])
+        self.assertEqual(view["jobId"], job_id)
+        agg = store.get_progress(bid, submit_only=True)["submit"]
+        self.assertTrue(agg["active"])
+        self.assertEqual(agg["paths"], ["a.txt"])
+        store._submit_end(job_id)
+        done = store.get_progress(bid, submit_only=True, job_id=job_id)["submit"]
+        self.assertFalse(done["active"])
+
+    @staticmethod
+    def _run_capture(err, fn):
+        try:
+            fn()
+        except Exception as exc:  # pragma: no cover
+            err.append(exc)
 
 
 if __name__ == "__main__":

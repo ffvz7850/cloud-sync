@@ -1934,9 +1934,11 @@ class AppHandler(BaseHTTPRequestHandler):
     # -- 目录绑定 --
 
     def h_bindings_list(self, query, body):
-        # 每次列表请求时同步队列状态
+        # 列表接口只读内存 + 触发后台刷新（单飞、节流），绝不等 OpenList 网络：
+        # 前端在扫描/提交期间每 1.5~2 秒轮询一次，同步刷新会把列表拖成几秒甚至
+        # 十几秒（碰上 429），还会把请求叠起来把 OpenList 打得更限流。
         store = self.ctx.bindings()
-        store.refresh_statuses()
+        store.refresh_statuses_async()
         self._json({"ok": True, "bindings": store.list_bindings()})
 
     def h_bindings_detail(self, query, body):
@@ -1946,6 +1948,9 @@ class AppHandler(BaseHTTPRequestHandler):
         data = store.get_binding(binding_id)
         if not data:
             raise ApiError("绑定不存在", 404)
+        # snapshot 是扫描用的几十 KB~几 MB 内部指纹，前端一行都用不到；
+        # 原样返回会让每次展开卡片都拖 3.6 MB 过网关（备份绑定实测）。
+        data.pop("snapshot", None)
         self._json({"ok": True, "binding": data})
 
     def h_bindings_create(self, query, body):
@@ -2001,19 +2006,42 @@ class AppHandler(BaseHTTPRequestHandler):
             raise ApiError("relPaths 必须是数组")
         if target_ids is not None and not isinstance(target_ids, list):
             raise ApiError("targetIds 必须是数组")
+        # 3.4.0：不一致文件的逐条处理方式
+        #   ""/"skip"   —— 普通/批量上传（不一致目标跳过，只传缺失/失败）
+        #   "overwrite" —— 覆盖上传（指定 relPaths 的不一致目标）
+        #   "rename"    —— 加命名号（云端旧文件改成「名称 (1).扩展名」保留，再传本地版本）
+        conflict_action = (body.get("conflictAction") or "").strip().lower()
+        if conflict_action in ("", "skip"):
+            conflict_action = ""
+        elif conflict_action not in bindings_mod.CONFLICT_ACTIONS:
+            raise ApiError("conflictAction 只能是 overwrite 或 rename")
         store = self.ctx.bindings()
         if not store.get_binding(binding_id):
             raise ApiError("绑定不存在", 404)
         # asyncMode：前端新调用方式，校验通过后立刻返回，提交丢后台线程。
         # 不传则保持原同步行为（旧客户端 / 契约测试依赖同步返回的 queued）。
         if bool(body.get("asyncMode")):
-            self._spawn_submit(store, binding_id, rel_paths, target_ids, upload_all)
-            self._json({"ok": True, "accepted": True, "id": binding_id})
+            # 3.5.0：认领提前到请求线程，重叠立即 400；返回 jobId 供前端只轮询
+            # 本次提交的进度（同一绑定允许不同文件夹并行提交）。
+            try:
+                prepared = store.prepare_upload(
+                    binding_id, rel_paths=rel_paths, target_ids=target_ids,
+                    upload_all=upload_all, conflict_action=conflict_action or None)
+            except ValueError as exc:
+                raise ApiError(str(exc))
+            if prepared is None:
+                raise ApiError("绑定不存在", 404)
+            job_id, b, groups, action = prepared
+            if groups:
+                self._spawn_submit(store, job_id, b, groups, action)
+            self._json({"ok": True, "accepted": True, "id": binding_id,
+                        "jobId": job_id})
             return
         try:
             count = store.upload_files(
                 binding_id, rel_paths=rel_paths,
-                target_ids=target_ids, upload_all=upload_all)
+                target_ids=target_ids, upload_all=upload_all,
+                conflict_action=conflict_action or None)
         except ValueError as exc:
             raise ApiError(str(exc))
         if count is None:
@@ -2024,22 +2052,20 @@ class AppHandler(BaseHTTPRequestHandler):
         self._json({"ok": True, "queued": count,
                     "submit": progress.get("submit") or {}})
 
-    def _spawn_submit(self, store, binding_id, rel_paths, target_ids, upload_all):
-        """把一次提交丢到后台线程，立即返回。幂等闸门在 upload_files 内部。"""
+    def _spawn_submit(self, store, job_id, b, groups, action):
+        """把已认领好的提交 job 丢到后台线程执行，立即返回。"""
         def _run():
             try:
-                store.upload_files(
-                    binding_id, rel_paths=rel_paths,
-                    target_ids=target_ids, upload_all=upload_all)
+                store.run_prepared_upload(job_id, b, groups, action)
             except Exception as exc:
-                # upload_files 内部已做异常收尾（会写 phase=error）；这里兜底记日志，
+                # run_prepared_upload 内部已把 job 标为失败；这里兜底记日志，
                 # 绝不让线程里的异常静默消失。
                 try:
                     self.ctx.log("异步提交后台异常：%s" % exc)
                 except Exception:
                     pass
         threading.Thread(target=_run, daemon=True,
-                         name="submit-%s" % str(binding_id)[:12]).start()
+                         name="submit-%s" % str(b.get("id") or "")[:12]).start()
 
     def h_bindings_progress(self, query, body):
         # 必须用 _arg 取首个值：parse_qs 会把所有值包成 list，直接
@@ -2050,7 +2076,8 @@ class AppHandler(BaseHTTPRequestHandler):
         # submit=1：只要「提交阶段」的进度 —— 纯内存、不发任何网络请求。
         # 前端在提交进行中每秒刷好几次进度条，走的就是这条轻量路径。
         prog = store.get_progress(
-            binding_id, submit_only=_as_bool(_arg(query, "submit", "")))
+            binding_id, submit_only=_as_bool(_arg(query, "submit", "")),
+            job_id=_arg(query, "job", "") or None)
         self._json({"ok": True, "progress": prog})
 
     # -- 日志 / favicon --

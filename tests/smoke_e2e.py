@@ -611,8 +611,8 @@ def main():
 
         st, d = call(base, "POST", "/api/bindings/upload", {"id": bid, "all": True})
         check("提交全部上传", st == 200 and d.get("queued") == 3, repr(d)[:200])
-        check("冲突策略真的透传给了服务端（skip_existing）",
-              any(c.get("skip_existing") for c in COPIED),
+        check("上传统一用 overwrite 让 OpenList 跳过逐文件查重（秒建任务）",
+              any(c.get("overwrite") for c in COPIED),
               repr(COPIED[-2:]))
 
         print("[9] 任务完成后回云端核对（正确判为已同步）")

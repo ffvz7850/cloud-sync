@@ -6,8 +6,10 @@ APPNAME="cloud-sync"
 APPDEST="${TRIM_APPDEST:-/var/apps/${APPNAME}/target}"
 PKGVAR="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}"
 PKGETC="${TRIM_PKGETC:-/var/apps/${APPNAME}/etc}"
+PKGTMP="${TRIM_PKGTMP:-/var/apps/${APPNAME}/tmp}"
 
 LOG_FILE="${PKGVAR}/info.log"
+ERR_FILE="${PKGVAR}/stderr.log"
 PID_FILE="${PKGVAR}/app.pid"
 SOCKET_FILE="${APPDEST}/app.sock"
 CONF_FILE="${PKGETC}/settings.conf"
@@ -48,13 +50,32 @@ check_process() {
     return 1
 }
 
+# PID 文件里的数字只代表「上次记下的进程号」。系统重启后这个号会被别的进程
+# 复用（2026-12-13 重启后 3705 变成了 trim_app_center）：只 kill -0 会误判
+# 应用还活着，start 直接 return 0 不拉起服务 → 网关拿到陈旧 socket → Bad Gateway。
+# 必须核对 /proc/<pid>/cmdline 真的是本应用的 server/main.py 才能算数。
+pid_is_ours() {
+    local pid=$1
+    check_process "${pid}" || return 1
+    local cmdline=""
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2> /dev/null)
+    fi
+    case "${cmdline}" in
+        *"${SERVER}"*) return 0 ;;
+        *"${APPNAME}/target/server/main.py"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 status() {
     if [ -f "${PID_FILE}" ]; then
         local pid
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
-        if check_process "${pid}"; then
+        if pid_is_ours "${pid}"; then
             return 0
         fi
+        log_msg "stale pid file: pid ${pid} is not ${APPNAME} server, removing (pid reused?)"
         rm -f "${PID_FILE}"
     fi
     return 1
@@ -65,7 +86,7 @@ start_process() {
         return 0
     fi
 
-    mkdir -p "${PKGVAR}" "${PKGETC}" 2> /dev/null
+    mkdir -p "${PKGVAR}" "${PKGETC}" "${PKGTMP}" 2> /dev/null
 
     if [ ! -f "${SERVER}" ]; then
         echo "应用文件缺失：${SERVER}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
@@ -87,11 +108,19 @@ start_process() {
     rm -f "${SOCKET_FILE}"
     log_msg "starting: python=${PY} socket=${SOCKET_FILE}"
 
+    # 显式传 TRIM_* 路径：从命令行手工执行 start 时（没有应用中心注入的环境变量）
+    # 也能落到真实数据目录，而不是退回工程下的 _devdata。
+    # 应用日志由 main.py 的 Logger 写 info.log；stderr 单独一个文件，避免与
+    # Logger 的 stderr 回显叠成「每行日志出现两遍」。
     PYTHONUNBUFFERED=1 \
+        TRIM_APPDEST="${APPDEST}" \
+        TRIM_PKGVAR="${PKGVAR}" \
+        TRIM_PKGETC="${PKGETC}" \
+        TRIM_PKGTMP="${PKGTMP}" \
         TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS}" \
         "${PY}" "${SERVER}" run \
         --socket "${SOCKET_FILE}" \
-        >> "${LOG_FILE}" 2>&1 &
+        >> "${ERR_FILE}" 2>&1 &
 
     printf "%s" "$!" > "${PID_FILE}"
 
@@ -99,7 +128,7 @@ start_process() {
     local count=0
     while [ ${count} -lt 10 ]; do
         if ! status; then
-            log_msg "process exited during startup, see ${LOG_FILE}"
+            log_msg "process exited during startup, see ${LOG_FILE} / ${ERR_FILE}"
             return 1
         fi
         sleep 1
@@ -112,7 +141,7 @@ start_process() {
     # 等满 10 秒仍没看到 socket，说明后端启动即崩或初始化卡住
     if [ ! -S "${SOCKET_FILE}" ]; then
         log_msg "timeout: socket ${SOCKET_FILE} not created within 10s"
-        echo "应用启动超时：socket 未创建，见 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+        echo "应用启动超时：socket 未创建，见 ${LOG_FILE} / ${ERR_FILE}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
         stop_process
         return 1
     fi
@@ -127,21 +156,24 @@ stop_process() {
     if [ -r "${PID_FILE}" ]; then
         local pid
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
-        if check_process "${pid}"; then
+        if pid_is_ours "${pid}"; then
             log_msg "send TERM to pid ${pid}"
             kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1
 
             local count=0
-            while check_process "${pid}" && [ ${count} -lt 12 ]; do
+            while pid_is_ours "${pid}" && [ ${count} -lt 12 ]; do
                 sleep 1
                 count=$((count + 1))
             done
 
-            if check_process "${pid}"; then
+            if pid_is_ours "${pid}"; then
                 log_msg "send KILL to pid ${pid}"
                 kill -KILL "${pid}" >> "${LOG_FILE}" 2>&1
                 sleep 1
             fi
+        else
+            # 不是本应用的进程（PID 被复用）—— 绝不能杀，只清理陈旧文件
+            log_msg "stale pid file on stop: pid ${pid} is not ${APPNAME}, skip kill"
         fi
         rm -f "${PID_FILE}"
     fi

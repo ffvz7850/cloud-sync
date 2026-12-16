@@ -571,5 +571,66 @@ class TaskManagementTest(unittest.TestCase):
                          "5/6/7 才算失败；2 成功、4 取消、缺省当成功")
 
 
+class RateLimitRetryTest(unittest.TestCase):
+    """上游 429（豆包限流）要退避重试，别直接把扫描/提交判失败。"""
+
+    def setUp(self):
+        self._real_sleep = openlist.time.sleep
+        self.sleeps = []
+        openlist.time.sleep = lambda sec: self.sleeps.append(sec)
+
+    def tearDown(self):
+        openlist.time.sleep = self._real_sleep
+
+    def test_429_then_success(self):
+        transport = FakeTransport()
+        transport.push("POST", "/api/fs/list", {
+            "code": 500, "data": None,
+            "message": "failed to list objs: [doubao_new] decode response failed "
+                       "(status: 429 Too Many Requests, content-type: , body: )"})
+        transport.push("POST", "/api/fs/list", {
+            "code": 200, "message": "success",
+            "data": {"content": [], "total": 0, "write": True}})
+        client, _ = make_client(transport)
+        with PatchTransport(transport):
+            data = client.list_dir("/x")
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(len(transport.calls), 2, "429 之后应重试一次")
+        self.assertTrue(self.sleeps and self.sleeps[0] > 0, "重试前必须退避等待")
+
+    def test_gives_up_after_max_retries(self):
+        transport = FakeTransport()
+        for _ in range(4):
+            transport.push("POST", "/api/fs/list", {
+                "code": 500, "data": None,
+                "message": "status: 429 Too Many Requests"})
+        client, _ = make_client(transport)
+        with PatchTransport(transport):
+            with self.assertRaises(openlist.OpenlistError):
+                client.list_dir("/x")
+        self.assertEqual(len(transport.calls), 4, "首次 + 3 次重试后放弃")
+
+    def test_ordinary_business_error_not_retried(self):
+        transport = FakeTransport()
+        transport.push("POST", "/api/fs/list", {
+            "code": 500, "data": None, "message": "disk full"})
+        client, _ = make_client(transport)
+        with PatchTransport(transport):
+            with self.assertRaises(openlist.OpenlistError):
+                client.list_dir("/x")
+        self.assertEqual(len(transport.calls), 1, "普通业务错误不该重试")
+        self.assertEqual(self.sleeps, [])
+
+    def test_ratelimit_detector(self):
+        self.assertTrue(openlist.is_ratelimit_error(
+            openlist.OpenlistError("status: 429 Too Many Requests")))
+        self.assertTrue(openlist.is_ratelimit_error(
+            openlist.OpenlistError("too many requests, slow down")))
+        self.assertFalse(openlist.is_ratelimit_error(
+            openlist.OpenlistError("path /429/failed not exist")))
+        self.assertFalse(openlist.is_ratelimit_error(
+            openlist.OpenlistError("429")))   # 光一个数字不算
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
